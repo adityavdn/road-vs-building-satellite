@@ -1,0 +1,17 @@
+fold,test_images,test_patches,TP,FP,TN,FN,accuracy
+1,8,81,52,2,24,3,0.9383
+2,8,132,35,0,93,4,0.9697
+3,7,238,124,2,80,32,0.8571
+4,7,178,75,11,86,6,0.9045
+5,7,171,66,4,98,3,0.9591
+pooled,37,800,352,19,381,48,0.9163
+precision,0.9488
+recall,0.8800
+specificity,0.9525
+F1,0.9131
+AUC,0.9799
+AUC_CI95_low,0.9700
+AUC_CI95_high,0.9898
+accuracy_CI95_low,0.8950
+accuracy_CI95_high,0.9335
+binomial_log10_p_vs_0.5,-142.1

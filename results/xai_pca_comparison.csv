@@ -1,0 +1,5 @@
+model_input,dimensions,accuracy,AUC
+first_3_PCs,3,0.8788,0.9610
+first_5_PCs,5,0.8862,0.9663
+first_10_PCs,10,0.8938,0.9689
+all_features,34,0.9163,0.9799
