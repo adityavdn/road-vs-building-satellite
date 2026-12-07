@@ -228,6 +228,8 @@ fprintf('Maps: mean IoU road|road+bld %.3f, all pixels %.3f, precision %.3f, rec
         meanOf(MP(:, 3)), meanOf(MP(:, 4)), meanOf(MP(:, 5)), meanOf(MP(:, 6)), size(MP, 1));
 
 %% ------------------------------------------ Task 5: figures
+try, set(groot, 'defaultFigureTheme', 'light'); catch, end   % white figures in dark-mode MATLAB Online
+set(groot, 'defaultFigureColor', 'w');
 top = fOrd(1:4);
 Zall = zscore(FEAT);
 fig = figure('Visible', 'off', 'Position', [0 0 900 700]);           % 3-D feature space
@@ -282,7 +284,7 @@ for j = 1:numel(mapShow)
     title(sprintf('predicted road, IoU %.2f (road+bld) / %.2f (all)', ms{4}));
 end
 saveFig(fig, RESULTS_DIR, 'f6_maps');
-save(fullfile(RESULTS_DIR, 'final.mat'), 'PP', 'ST', 'FS', 'R', 'MC', 'SC', 'chL', 'chR', 'selCount', 'KC', 'MP', 'names', 'MODELS');
+save(fullfile(RESULTS_DIR, 'final.mat'), 'FEAT', 'y', 'src', 'foldOf', 'PP', 'ST', 'FS', 'R', 'MC', 'SC', 'chL', 'chR', 'selCount', 'KC', 'MP', 'names', 'MODELS');
 fprintf('All done in %.0f s. Results in %s\n', toc, RESULTS_DIR);
 end
 
@@ -459,7 +461,7 @@ for r = 1:size(A, 1), fprintf(fid, '%s\n', sprintf('%.6g,', A(r, :))); end
 fclose(fid);
 end
 
-%% ===================================================================== 
+%% =====================================================================
 %%   Helpers reused unchanged from ADS_midterm.m
 %% =====================================================================
 %%                        TASK 2 helper functions
