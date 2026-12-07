@@ -39,7 +39,27 @@ Settings at the top of the script: `P = 64` (patch size), `PURITY = 0.60`, `N_PE
 
 
 
-## Final stage: road vs roof in 25 cm aerial imagery of London (`final/`)
+## Final stage (main): finishing the mid-term plan on the same Kaggle data (`final/code/ADS_final.m`)
+
+One self-contained file (downloads the dataset if missing, no MATLAB built-in maths). Same 800 patches and image-grouped folds as the mid-term, plus the steps the mid-term planned:
+
+| Model (5-fold CV by image, nested tuning) | Accuracy [95% CI] | F1 | AUC |
+|---|---|---|---|
+| Logistic regression | 0.916 [0.895, 0.934] | 0.913 | 0.980 |
+| Linear SVM + Fisher selection, tuned | 0.910 [0.888, 0.928] | 0.908 | 0.959 |
+| RBF SVM (mid-term) | 0.936 [0.917, 0.951] | 0.935 | 0.989 |
+| **RBF SVM, tuned** | **0.971 [0.957, 0.981]** | **0.971** | **0.991** |
+| Random forest | 0.951 [0.934, 0.964] | 0.952 | 0.986 |
+
+- 31 of 34 features differ between classes (Welch, Bonferroni); black top-hat strongest (d = -2.87).
+- Patch size 64 px and purity 0.60 beat 32/96 px and purity 0.5/0.7/0.8.
+- Whole-image road maps on 10 held-out images: road IoU 0.62 within road + building pixels, 0.17 over all pixels (land, sand and water get called road).
+
+![Densities](final/figs/f2_overlap.png)
+![Models](final/figs/f4_models.png)
+![Maps](final/figs/f6_maps.png)
+
+## Side quest: road vs roof in 25 cm aerial imagery of London (`final/`)
 
 The final version moves to real 25 cm Getmapping aerial tiles (EDINA Digimap): a 4 x 4 km training area around Roehampton and an unseen 2 x 2 km test area at Old Oak Common (rail yards, sheds, building sites). Labels come from OpenStreetMap (ODbL): building polygons for roofs, road centre lines buffered by road class. Imagery is under a university licence and is not included here.
 
