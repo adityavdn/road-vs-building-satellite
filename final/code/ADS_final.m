@@ -1,0 +1,2205 @@
+function ADS_final()
+%ADS_FINAL  Final pipeline for CMP-L014-0 Applications of Data Science.
+%
+% Continues ADS_midterm.m on the same Kaggle data, sample and folds. The mid-term
+% ended with this plan for the final stage:
+%   (1) drop redundant attributes (Fisher's score) and tune the linear SVM;
+%   (2) slide the chosen model over whole images to draw road maps;
+%   risks: vary the patch size (32-96 px) and the purity (0.5-0.8).
+% This file does those three things, adds hyper-parameter tuning for the RBF SVM,
+% and repeats the statistics on the final sample.
+%
+% INPUT : DATA_DIR with images/imageNNNN.jpg and masks/maskNNNN.png
+%         (Kaggle "Multi-Source Satellite Imagery for Segmentation", CC0).
+%         If it is missing, the public zip is downloaded from Kaggle (Task 7).
+% OUTPUT: RESULTS_DIR (results_final/) with tables (*.csv) and figures (*.png).
+%
+% BUILT-IN POLICY: as in the mid-term. Every method, and the basic maths, is written
+% by hand in the helper sections at the end of this file. Only the language, array
+% tools, file reading/writing and plotting are MATLAB's.
+% Runs in MATLAB R2016b or later. parfor runs serially when no pool is open.
+
+%% ---------------------------------------------------------------- settings
+codeDir = fileparts(mfilename('fullpath'));
+if exist(fullfile(codeDir, '..', 'all'), 'dir')
+    baseDir = fullfile(codeDir, '..');
+else
+    baseDir = codeDir;
+end
+DATA_DIR    = fullfile(baseDir, 'all');
+DATA_URL    = ['https://www.kaggle.com/api/v1/datasets/download/hammadjavaid/' ...
+               'multi-source-satellite-imagery-for-segmentation?datasetVersionNumber=1'];
+RESULTS_DIR = fullfile(baseDir, 'results_final');
+P0       = 64;              % mid-term patch size
+PUR0     = 0.60;            % mid-term purity
+N_PER    = 400;             % patches per class (brief asks for >= 200)
+SEED     = 2026;            % same seed as the mid-term, so the main sample is identical
+K_FOLD   = 5;
+P_GRID   = [32 64 96];      % patch-size test (purity 0.60)
+PUR_GRID = [0.5 0.6 0.7 0.8];   % purity test (patch 64)
+K_GRID   = [5 10 15 20 25 34];  % features kept after Fisher ranking
+LAM_GRID = [1e-4 1e-3 1e-2 1e-1];   % linear SVM penalty
+RBF_LAM  = [0.25 1 4];      % RBF SVM: multiplier of lambda = 1/n
+RBF_SIG  = [0.5 1 2];       % RBF SVM: multiplier of the median-distance width
+N_MAP    = 2;               % whole images mapped per test fold
+MAP_MAX  = 1536;            % maps use the top-left MAP_MAX x MAP_MAX crop of big images
+COL6 = [60 16 152; 132 41 246; 110 193 228; 254 221 58; 226 169 41; 155 155 155];
+BUILDING = 1;  ROAD = 3;
+CLR_ROAD = COL6(ROAD, :) / 255;  CLR_BLD = COL6(BUILDING, :) / 255;
+
+zipFile = fullfile(baseDir, 'all.zip');
+if ~exist(DATA_DIR, 'dir') && ~exist(zipFile, 'file')
+    fprintf('Downloading the dataset (573 MB) from Kaggle ...\n');
+    websave(zipFile, DATA_URL, weboptions('Timeout', 900));
+end
+if ~exist(DATA_DIR, 'dir'), unzip(zipFile, baseDir); end
+if ~exist(RESULTS_DIR, 'dir'), mkdir(RESULTS_DIR); end
+tic;
+
+%% ------------------------------------------- Task 2: label every mask once
+nImg = 203;
+Ls = cell(1, nImg);  valid = true(1, nImg);
+for i = 1:nImg
+    [L, ex] = labelMask(imread(fullfile(DATA_DIR, 'masks', sprintf('mask%04d.png', i))), COL6);
+    Ls{i} = uint8(L);  valid(i) = ex >= 0.5;      % same corrupted-mask rule as the mid-term
+end
+fprintf('Masks labelled (%.0f s)\n', toc);
+
+%% ------------------------ risk test: patch size and purity (mid-term plan)
+% For each setting: rebuild the balanced sample, extract the 34 features, and score
+% logistic regression and the RBF SVM with image-grouped 5-fold CV. The setting
+% 64 px / 0.60 is the mid-term sample and becomes the main data set below.
+cfg = [P_GRID' , PUR0 * ones(numel(P_GRID), 1); P0 * ones(numel(PUR_GRID), 1), PUR_GRID'];
+cfg = cfg([1 2 3 4 6 7], :);                     % 64/0.60 appears once
+PP  = zeros(size(cfg, 1), 9);   % P, purity, road avail, bld avail, n/class, accLR, accRBF, CI lo, CI hi
+candP = cell(1, numel(P_GRID));               % one scan per patch size
+for c = 1:size(cfg, 1)
+    P = cfg(c, 1);  pur = cfg(c, 2);  ip = myFind(P_GRID == P);
+    if isempty(candP{ip}), candP{ip} = candidates(Ls, valid, P, 0.5, ROAD, BUILDING); end
+    candAll = candP{ip};
+    cand = candAll(candAll(:, 5) >= pur, :);
+    [sel, y, src, nAv] = sampleBalanced(cand, N_PER, SEED, ROAD, BUILDING, nImg);
+    [FEAT, X] = patchFeatures(DATA_DIR, cand, sel, P);
+    foldOf = imageFolds(src, K_FOLD, SEED + 2);
+    s1 = zeros(numel(y), 1);  s2 = s1;
+    for k = 1:K_FOLD
+        tr = foldOf ~= k;  te = ~tr;
+        s1(te) = predictLogReg(trainLogReg(FEAT(tr, :), y(tr), 0.05), FEAT(te, :)) - 0.5;
+        [Ztr, Zte] = standardiseTrainTest(FEAT(tr, :), FEAT(te, :));
+        s2(te) = rbfSvmScore(Ztr, y(tr), Zte);
+    end
+    nOk = mySum((s2 > 0) == (y == 1));
+    [lo, hi] = wilsonCI(nOk, numel(y));
+    PP(c, :) = [P, pur, nAv, numel(y) / 2, meanOf(double((s1 > 0) == (y == 1))), nOk / numel(y), lo, hi];
+    fprintf('  P=%d purity=%.2f: %d/class, LR %.3f, RBF %.3f (%.0f s)\n', P, pur, numel(y) / 2, PP(c, 6:7), toc);
+    if P == P0 && pur == PUR0                     % keep the main sample
+        mFEAT = FEAT;  my = y;  msrc = src;  mfold = foldOf;  mX = X;
+    end
+end
+writeTable(fullfile(RESULTS_DIR, 'patch_purity.csv'), ...
+    'patch,purity,road_available,building_available,n_per_class,acc_LR,acc_RBF,rbf_ci_low,rbf_ci_high', PP);
+FEAT = mFEAT;  y = my;  src = msrc;  foldOf = mfold;  X = mX;
+[~, names] = extractFeatures(X(:, :, :, 1));
+N = numel(y);  nF = numel(names);
+
+%% ------------------------------------------ Task 4: statistics on the final sample
+% Descriptive stats per class; Welch t and Mann-Whitney U per feature (Bonferroni
+% 0.05/34); Cohen's d; Fisher score J = (mu_r - mu_b)^2 / (s_r^2 + s_b^2).
+FS = fisherScore(FEAT, y);
+ST = zeros(nF, 16);
+for f = 1:nF
+    a = FEAT(y == 1, f);  b = FEAT(y == 0, f);
+    da = describe(a);  db = describe(b);
+    [t, df, lpt, lo, hi] = welchT(a, b);
+    [~, z, lpu, rb] = mannWhitney(a, b);
+    ST(f, :) = [da([1 2 3]), db([1 2 3]), cohenD(a, b), t, df, lpt, lo, hi, z, lpu, rb, FS(f)];
+end
+fid = fopen(fullfile(RESULTS_DIR, 'stats_final.csv'), 'w');
+fprintf(fid, ['feature,mean_road,median_road,sd_road,mean_bld,median_bld,sd_bld,cohen_d,welch_t,df,' ...
+              'welch_log10p,diff_ci_low,diff_ci_high,mw_z,mw_log10p,rank_biserial,fisher\n']);
+for f = 1:nF
+    fprintf(fid, '%s,%s\n', names{f}, sprintf('%.5g,', ST(f, :)));
+end
+fclose(fid);
+fOrd = descendingOrder(FS);
+fprintf('Stats: %d/%d features significant (Welch, Bonferroni); top Fisher: %s, %s, %s\n', ...
+        mySum(ST(:, 10) < myLog10(0.05 / nF)), nF, names{fOrd(1:3)});
+
+%% ------------------------------------------ Task 6: tuned models (nested CV)
+% Same image-grouped folds as the mid-term. Inside each outer training set an inner
+% grouped CV picks (a) the number of Fisher-ranked, non-redundant features and the
+% penalty of the linear SVM, and (b) the penalty and kernel width of the RBF SVM.
+% The test fold never helps choose anything.
+MODELS = {'Logistic regression', 'Linear SVM (mid-term)', 'Linear SVM + Fisher, tuned', ...
+          'RBF SVM (mid-term)', 'RBF SVM tuned', 'Random forest'};
+nM = numel(MODELS);  SC = zeros(N, nM);  TH = [0.5 0 0 0 0 0.5];
+GL = gridOf(K_GRID, LAM_GRID);  GR = gridOf(RBF_LAM, RBF_SIG);
+chL = zeros(K_FOLD, 2);  chR = zeros(K_FOLD, 2);  selCount = zeros(1, nF);
+KC = zeros(K_FOLD, numel(K_GRID));                % descriptive curve: accuracy vs k
+for k = 1:K_FOLD
+    tr = foldOf ~= k;  te = ~tr;  ytr = y(tr);
+    [Ztr, Zte] = standardiseTrainTest(FEAT(tr, :), FEAT(te, :));
+    SC(te, 1) = predictLogReg(trainLogReg(FEAT(tr, :), ytr, 0.05), FEAT(te, :));
+    SC(te, 2) = svmScore(Ztr, ytr, Zte);
+    chL(k, :) = tuneGrid(@linSel, Ztr, ytr, foldOf(tr), GL);
+    [SC(te, 3), keep] = linSel(Ztr, ytr, Zte, chL(k, :));
+    selCount(keep) = selCount(keep) + 1;
+    SC(te, 4) = rbfSvmScore(Ztr, ytr, Zte);
+    chR(k, :) = tuneGrid(@rbfP, Ztr, ytr, foldOf(tr), GR);
+    SC(te, 5) = rbfP(Ztr, ytr, Zte, chR(k, :));
+    SC(te, 6) = forestScore(Ztr, ytr, Zte, 200, 6, SEED + 10 + k);
+    for g = 1:numel(K_GRID)
+        KC(k, g) = meanOf(double((linSel(Ztr, ytr, Zte, [K_GRID(g) 0.01]) > 0) == (y(te) == 1)));
+    end
+    fprintf('  fold %d: linear k=%d lambda=%g, RBF x%.2g lambda x%.2g sigma (%.0f s)\n', k, chL(k, :), chR(k, :), toc);
+end
+R = zeros(nM, 8);  MC = zeros(nM, 4);
+ok = (SC >= TH) == (y == 1);
+for m = 1:nM
+    R(m, :) = binaryMetrics(SC(:, m), TH(m), y);
+    b1 = mySum(ok(:, 1) & ~ok(:, m));  c1 = mySum(~ok(:, 1) & ok(:, m));
+    b6 = mySum(ok(:, 6) & ~ok(:, m));  c6 = mySum(~ok(:, 6) & ok(:, m));
+    MC(m, :) = [mcnemarExact(b1, c1), mcnemarExact(b6, c6), c1 - b1, c6 - b6];
+end
+[lo, hi] = deal(zeros(nM, 1));
+for m = 1:nM, [lo(m), hi(m)] = aucCI(R(m, 8), mySum(y), N - mySum(y)); end
+fid = fopen(fullfile(RESULTS_DIR, 'model_final.csv'), 'w');
+fprintf(fid, ['model,accuracy,acc_ci_low,acc_ci_high,precision,recall,specificity,F1,AUC,auc_ci_low,auc_ci_high,' ...
+              'mcnemar_vs_LR_log10p,mcnemar_vs_RF_log10p,net_wins_vs_LR,net_wins_vs_RF\n']);
+for m = 1:nM
+    fprintf(fid, '%s,%s\n', MODELS{m}, sprintf('%.4f,', [R(m, :), lo(m), hi(m), MC(m, :)]));
+end
+fclose(fid);
+writeTable(fullfile(RESULTS_DIR, 'tuning.csv'), 'fold,k,lambda,rbf_lambda_mult,rbf_sigma_mult', [(1:K_FOLD)', chL, chR]);
+fid = fopen(fullfile(RESULTS_DIR, 'fisher_selection.csv'), 'w');
+fprintf(fid, 'feature,fisher,times_selected_of_5\n');
+for f = fOrd(:)', fprintf(fid, '%s,%.4f,%d\n', names{f}, FS(f), selCount(f)); end
+fclose(fid);
+for m = 1:nM
+    fprintf('  %-28s acc %.3f (%.3f-%.3f) F1 %.3f AUC %.3f  McNemar p: vs LR %s, vs RF %s\n', ...
+            MODELS{m}, R(m, 1:3), R(m, 7), R(m, 8), pText(MC(m, 1)), pText(MC(m, 2)));
+end
+
+%% ------------------------------------------ road maps on held-out whole images
+% Mid-term plan step 2. For each outer fold, the tuned RBF SVM is trained on that
+% fold's training patches and slid (stride = P) over N_MAP images of the test fold.
+% IoU of the road class is measured (a) over road + building pixels only, which is
+% the problem the model was trained for, and (b) over all pixels, where land,
+% vegetation and water must also be rejected.
+MP = zeros(0, 7);   % image, windows, IoU road|road+bld, IoU all, precision all, recall all, frac other
+mapShow = {};
+for k = 1:K_FOLD
+    tr = foldOf ~= k;
+    [Ztr, ~, mu, sd] = standardiseKeep(FEAT(tr, :));
+    imgsK = uniqueInts(src(foldOf == k));
+    picked = 0;
+    for i = reshape(imgsK, 1, [])
+        Lr = Ls{i};
+        if mySum(mySum(double(Lr == ROAD))) < 4 * P0 * P0, continue; end
+        I = imread(fullfile(DATA_DIR, 'images', sprintf('image%04d.jpg', i)));
+        H = myMin(size(I, 1), MAP_MAX);  W = myMin(size(I, 2), MAP_MAX);
+        H = H - myMod(H, P0);  W = W - myMod(W, P0);
+        I = I(1:H, 1:W, :);  Lr = Lr(1:H, 1:W);
+        [rr, cc] = myMeshgrid(1:P0:H, 1:P0:W);  rr = rr(:);  cc = cc(:);  nw = numel(rr);
+        Fw = zeros(nw, nF);
+        parfor w = 1:nw
+            Fw(w, :) = extractFeatures(I(rr(w):rr(w) + P0 - 1, cc(w):cc(w) + P0 - 1, :));
+        end
+        s = rbfP(Ztr, y(tr), (Fw - mu) ./ sd, chR(k, :));
+        pred = false(H, W);
+        for w = myFind(s > 0)'
+            pred(rr(w):rr(w) + P0 - 1, cc(w):cc(w) + P0 - 1) = true;
+        end
+        road = Lr == ROAD;  rb = road | Lr == BUILDING;
+        iouRB = mySum(mySum(double(pred & road & rb))) / myMax(mySum(mySum(double((pred | road) & rb))), 1);
+        tp = mySum(mySum(double(pred & road)));
+        MP(end + 1, :) = [i, nw, iouRB, tp / myMax(mySum(mySum(double(pred | road))), 1), ...
+                          tp / myMax(mySum(mySum(double(pred))), 1), tp / myMax(mySum(mySum(double(road))), 1), ...
+                          1 - mySum(mySum(double(rb))) / (H * W)]; %#ok<AGROW>
+        if numel(mapShow) < 3, mapShow{end + 1} = {I, Lr, pred, MP(end, 3:4)}; end %#ok<AGROW>
+        fprintf('  map image %d (%d windows): IoU road|road+bld %.3f, IoU all %.3f (%.0f s)\n', i, nw, MP(end, 3:4), toc);
+        picked = picked + 1;
+        if picked == N_MAP, break; end
+    end
+end
+writeTable(fullfile(RESULTS_DIR, 'maps_iou.csv'), ...
+    'image,windows,iou_road_within_road_building,iou_road_all_pixels,precision_all,recall_all,share_other_classes', MP);
+fprintf('Maps: mean IoU road|road+bld %.3f, all pixels %.3f, precision %.3f, recall %.3f over %d images\n', ...
+        meanOf(MP(:, 3)), meanOf(MP(:, 4)), meanOf(MP(:, 5)), meanOf(MP(:, 6)), size(MP, 1));
+
+%% ------------------------------------------ Task 5: figures
+top = fOrd(1:4);
+Zall = zscore(FEAT);
+fig = figure('Visible', 'off', 'Position', [0 0 900 700]);           % 3-D feature space
+scatter3(FEAT(y == 1, top(1)), FEAT(y == 1, top(2)), FEAT(y == 1, top(3)), 14, CLR_ROAD, 'filled');  hold on
+scatter3(FEAT(y == 0, top(1)), FEAT(y == 0, top(2)), FEAT(y == 0, top(3)), 14, CLR_BLD, 'filled');
+xlabel(names{top(1)});  ylabel(names{top(2)});  zlabel(names{top(3)});  grid on;  view(40, 25);
+legend({'road', 'building'});  title('Top three Fisher-ranked features');
+saveFig(fig, RESULTS_DIR, 'f1_fisher3d');
+
+fig = figure('Visible', 'off', 'Position', [0 0 1000 500]);          % overlapping densities, one axis
+sty = {'-', '--', ':', '-.'};  hold on;  lg = {};
+for j = 1:4
+    [xr, dr] = kde(Zall(y == 1, top(j)), 200);  [xb, db] = kde(Zall(y == 0, top(j)), 200);
+    plot(xr, dr, sty{j}, 'Color', CLR_ROAD, 'LineWidth', 1.8);
+    plot(xb, db, sty{j}, 'Color', CLR_BLD, 'LineWidth', 1.8);
+    lg = [lg, {[names{top(j)} ' road'], [names{top(j)} ' building']}]; %#ok<AGROW>
+end
+xlabel('standardised value (z)');  ylabel('density');  legend(lg, 'Location', 'northeastoutside');
+title('Class densities of the four top Fisher features');
+saveFig(fig, RESULTS_DIR, 'f2_overlap');
+
+fig = figure('Visible', 'off', 'Position', [0 0 1100 420]);          % patch size and purity
+subplot(1, 2, 1);  plotCI(PP(1:3, 1), PP(1:3, 7:9), 'patch size (px)');
+subplot(1, 2, 2);  plotCI(PP([4 2 5 6], 2), PP([4 2 5 6], 7:9), 'purity');
+saveFig(fig, RESULTS_DIR, 'f3_patch_purity');
+
+fig = figure('Visible', 'off', 'Position', [0 0 1100 450]);          % models + k curve
+subplot(1, 2, 1);  bar(R(:, 1), 'FaceColor', [0.6 0.6 0.8]);  hold on
+errorbar(1:nM, R(:, 1), R(:, 1) - R(:, 2), R(:, 3) - R(:, 1), 'k.', 'LineWidth', 1.2);
+set(gca, 'XTickLabel', MODELS, 'XTickLabelRotation', 30);  ylim([0.8 1]);  ylabel('accuracy (95% Wilson CI)');
+subplot(1, 2, 2);  errorbar(K_GRID, meanOf2(KC), sdOf2(KC), 'o-', 'LineWidth', 1.5);
+xlabel('features kept (Fisher order, redundancy removed)');  ylabel('CV accuracy, linear SVM');  grid on
+saveFig(fig, RESULTS_DIR, 'f4_models');
+
+fig = figure('Visible', 'off', 'Position', [0 0 600 550]);  hold on   % ROC
+for m = 1:nM
+    [fp, tp] = rocCurve(SC(:, m), y);  plot(fp, tp, 'LineWidth', 1.4);
+end
+plot([0 1], [0 1], 'k:');  xlabel('false positive rate');  ylabel('true positive rate');
+legend(MODELS, 'Location', 'southeast');  title('ROC, out-of-fold scores');
+saveFig(fig, RESULTS_DIR, 'f5_roc');
+
+fig = figure('Visible', 'off', 'Position', [0 0 1200 400 * numel(mapShow)]);   % maps
+for j = 1:numel(mapShow)
+    ms = mapShow{j};  Lr = double(ms{2});
+    T = reshape(COL6(Lr(:), :) / 255, [size(Lr) 3]);
+    O = double(ms{1}) / 255;  m3 = repmat(ms{3}, [1 1 3]);
+    O(m3) = 0.5 * O(m3) + 0.5 * reshape(myRepmat(CLR_ROAD, mySum(ms{3}(:)), 1), [], 1);
+    subplot(numel(mapShow), 3, 3 * j - 2);  image(ms{1});  axis image off;  title('image');
+    subplot(numel(mapShow), 3, 3 * j - 1);  image(T);  axis image off;  title('true classes');
+    subplot(numel(mapShow), 3, 3 * j);  image(O);  axis image off;
+    title(sprintf('predicted road, IoU %.2f (road+bld) / %.2f (all)', ms{4}));
+end
+saveFig(fig, RESULTS_DIR, 'f6_maps');
+save(fullfile(RESULTS_DIR, 'final.mat'), 'PP', 'ST', 'FS', 'R', 'MC', 'SC', 'chL', 'chR', 'selCount', 'KC', 'MP', 'names', 'MODELS');
+fprintf('All done in %.0f s. Results in %s\n', toc, RESULTS_DIR);
+end
+
+%% =====================================================================
+%%                     final-stage helpers
+%% =====================================================================
+function cand = candidates(Ls, valid, P, minPur, ROAD, BUILDING)
+% Every PxP patch whose dominant class is road or building with share >= minPur.
+% Rows: [image, row, col, class, purity], in the same order as the mid-term scan.
+cand = zeros(0, 5);
+for i = reshape(myFind(valid), 1, [])
+    F = patchFractions(double(Ls{i}), P, 6);
+    for r = 1:size(F, 1)
+        for q = 1:size(F, 2)
+            [best, cls] = maxOf(squeeze(F(r, q, :))');
+            if best >= minPur && (cls == ROAD || cls == BUILDING)
+                cand(end + 1, :) = [i, (r - 1) * P + 1, (q - 1) * P + 1, cls, best]; %#ok<AGROW>
+            end
+        end
+    end
+end
+end
+
+function [sel, y, src, nAv] = sampleBalanced(cand, n, seed, ROAD, BUILDING, nImg)
+% Mid-term rule: buildings only from images that also give road patches.
+roadIdx = myFind(cand(:, 4) == ROAD)';
+hasRoad = false(1, nImg);  hasRoad(cand(roadIdx, 1)) = true;
+bldIdx  = myFind(cand(:, 4) == BUILDING & hasRoad(cand(:, 1))')';
+nAv = [numel(roadIdx), numel(bldIdx)];
+n = myMin(n, myMin(nAv(1), nAv(2)));
+pr = lcgShuffle(numel(roadIdx), seed);  pb = lcgShuffle(numel(bldIdx), seed + 1);
+sel = [roadIdx(pr(1:n)), bldIdx(pb(1:n))];
+y = [ones(n, 1); zeros(n, 1)];  src = cand(sel, 1);
+end
+
+function [FEAT, X] = patchFeatures(dataDir, cand, sel, P)
+N = numel(sel);  src = cand(sel, 1);  X = zeros(P, P, 3, N, 'uint8');
+for i = reshape(uniqueInts(src), 1, [])
+    I = imread(fullfile(dataDir, 'images', sprintf('image%04d.jpg', i)));
+    for j = myFind(src == i)'
+        r0 = cand(sel(j), 2);  c0 = cand(sel(j), 3);
+        X(:, :, :, j) = I(r0:r0 + P - 1, c0:c0 + P - 1, :);
+    end
+end
+FEAT = zeros(N, 34);
+parfor j = 1:N
+    FEAT(j, :) = extractFeatures(X(:, :, :, j));
+end
+end
+
+function foldOf = imageFolds(src, K, seed)
+% Whole source images go round-robin into K folds (mid-term rule, seed + 2).
+imgs = uniqueInts(src);  po = lcgShuffle(numel(imgs), seed);
+foldOf = zeros(numel(src), 1);
+for k = 1:numel(imgs)
+    foldOf(src == imgs(po(k))) = myMod(k - 1, K) + 1;
+end
+end
+
+function J = fisherScore(F, y)
+% J_f = (mean_road - mean_bld)^2 / (var_road + var_bld)
+a = F(y == 1, :);  b = F(y == 0, :);
+ma = mySum(a, 1) / size(a, 1);  mb = mySum(b, 1) / size(b, 1);
+va = mySum((a - ma) .^ 2, 1) / (size(a, 1) - 1);  vb = mySum((b - mb) .^ 2, 1) / (size(b, 1) - 1);
+J = (ma - mb) .^ 2 ./ (va + vb + EPS());
+end
+
+function keep = selectFeatures(Z, y, k)
+% Walk the features in Fisher order and keep one only if its |correlation| with
+% every feature already kept is below 0.95 (drops redundant attributes).
+order = descendingOrder(fisherScore(Z, y));
+Zs = zscore(Z);  C = (Zs' * Zs) / (size(Zs, 1) - 1);
+keep = [];
+for j = order(:)'
+    if isempty(keep) || myMax(myAbs(C(j, keep))) < 0.95, keep(end + 1) = j; end %#ok<AGROW>
+    if numel(keep) == k, break; end
+end
+end
+
+function [s, keep] = linSel(Ztr, ytr, Zte, g)
+% g = [features kept, lambda]
+keep = selectFeatures(Ztr, ytr, g(1));
+s = svmL(Ztr(:, keep), ytr, Zte(:, keep), g(2));
+end
+
+function s = svmL(Ztr, ytr, Zte, LAM)
+% svmScore from the mid-term with the penalty lambda as an argument.
+t = 2 * ytr - 1;  n = size(Ztr, 1);
+w = zeros(size(Ztr, 2), 1);  b = 0;  wa = w;  ba = 0;  na = 0;
+for it = 1:2000
+    act = t .* (Ztr * w + b) < 1;
+    gw = LAM * w - Ztr(act, :)' * t(act) / n;
+    gb = -mySum(t(act)) / n;
+    eta = 0.5 / mySqrt(it);
+    w = w - eta * gw;  b = b - eta * gb;
+    if it > 1000, wa = wa + w;  ba = ba + b;  na = na + 1; end
+end
+s = Zte * (wa / na) + ba / na;
+end
+
+function s = rbfP(Ztr, ytr, Zte, g)
+% rbfSvmScore from the mid-term with lambda = g(1)/n and width = g(2) x median distance.
+n = size(Ztr, 1);  t = 2 * ytr - 1;  LAM = g(1) / n;
+sq = mySum(Ztr .^ 2, 2);
+D2 = myMax(sq + sq' - 2 * (Ztr * Ztr'), 0);
+sub = 1:4:n;
+Ds = mySqrt(D2(sub, sub));  Ds = Ds(upperMask(numel(sub)));
+sig = g(2) * quantileOf(mySort(Ds), 0.5);
+K = myExp(-D2 / (2 * sig ^ 2));
+beta = zeros(n, 1);  b = 0;  ba = beta;  bb = 0;  na = 0;
+for it = 1:3000
+    act = t .* (K * beta + b) < 1;
+    eta = 1 / (LAM * it);
+    beta = (1 - eta * LAM) * beta + eta / n * (t .* act);
+    b = b + 0.5 / mySqrt(it) * mySum(t(act)) / n;
+    if it > 1500, ba = ba + beta;  bb = bb + b;  na = na + 1; end
+end
+s = zeros(size(Zte, 1), 1);
+for c0 = 1:4000:size(Zte, 1)                       % chunks keep memory small on big maps
+    c1 = myMin(c0 + 3999, size(Zte, 1));
+    sq2 = mySum(Zte(c0:c1, :) .^ 2, 2);
+    s(c0:c1) = myExp(-myMax(sq2 + sq' - 2 * (Zte(c0:c1, :) * Ztr'), 0) / (2 * sig ^ 2)) * (ba / na) + bb / na;
+end
+end
+
+function best = tuneGrid(fun, Z, y, fold, G)
+% Inner grouped CV: each inner fold held out once; the row of G with the most
+% correct inner predictions wins (ties -> first row).
+fs = uniqueInts(fold);  hits = zeros(1, size(G, 1));
+for a = 1:numel(fs)
+    tr = fold ~= fs(a);  te = ~tr;
+    for g = 1:size(G, 1)
+        hits(g) = hits(g) + mySum((fun(Z(tr, :), y(tr), Z(te, :), G(g, :)) > 0) == (y(te) == 1));
+    end
+end
+[~, i] = maxOf(hits);
+best = G(i, :);
+end
+
+function G = gridOf(a, b)
+G = zeros(numel(a) * numel(b), 2);  r = 0;
+for i = 1:numel(a)
+    for j = 1:numel(b)
+        r = r + 1;  G(r, :) = [a(i) b(j)];
+    end
+end
+end
+
+function [Z, F0, mu, sd] = standardiseKeep(F)
+% z-score with the mean and sd kept, to apply to new windows later.
+n = size(F, 1);  mu = mySum(F, 1) / n;
+sd = mySqrt(mySum((F - mu) .^ 2, 1) / (n - 1));  sd(sd == 0) = 1;
+Z = (F - mu) ./ sd;  F0 = F;
+end
+
+function m = meanOf2(A)
+m = mySum(A, 1) / size(A, 1);
+end
+
+function s = sdOf2(A)
+s = mySqrt(mySum((A - meanOf2(A)) .^ 2, 1) / (size(A, 1) - 1));
+end
+
+function plotCI(x, A, lab)
+% A = [accuracy, CI low, CI high]
+errorbar(1:numel(x), A(:, 1), A(:, 1) - A(:, 2), A(:, 3) - A(:, 1), 'o-', 'LineWidth', 1.5);
+set(gca, 'XTick', 1:numel(x), 'XTickLabel', x);  xlabel(lab);  ylabel('RBF SVM accuracy (95% CI)');
+ylim([0.8 1]);  grid on
+end
+
+function writeTable(file, header, A)
+fid = fopen(file, 'w');  fprintf(fid, '%s\n', header);
+for r = 1:size(A, 1), fprintf(fid, '%s\n', sprintf('%.6g,', A(r, :))); end
+fclose(fid);
+end
+
+%% ===================================================================== 
+%%   Helpers reused unchanged from ADS_midterm.m
+%% =====================================================================
+%%                        TASK 2 helper functions
+%% =====================================================================
+
+function tf = ismemberRow(v, list)
+% tf(k) is true when v(k) appears in list (hand-written ismember)
+tf = false(1, numel(v));
+for k = 1:numel(list)
+    tf = tf | (v == list(k));
+end
+end
+function [L, exact] = labelMask(M, COL)
+% Label each pixel with the class whose colour is nearest in RGB space:
+%   L(x,y) = argmin_c (R-Rc)^2 + (G-Gc)^2 + (B-Bc)^2
+% Rows are processed in blocks of 512 to keep memory small for 6000x6000 masks.
+[H, W, ~] = size(M);
+L = zeros(H, W, 'uint8');
+nExact = 0;
+for r0 = 1:512:H
+    r1  = myMin(r0 + 511, H);
+    blk = double(M(r0:r1, :, :));
+    best = inf(r1 - r0 + 1, W);
+    lab  = zeros(r1 - r0 + 1, W);
+    for k = 1:size(COL, 1)
+        d = (blk(:, :, 1) - COL(k, 1)).^2 + (blk(:, :, 2) - COL(k, 2)).^2 + ...
+            (blk(:, :, 3) - COL(k, 3)).^2;
+        better = d < best;               % pixels closer to class k than before
+        best(better) = d(better);
+        lab(better)  = k;
+    end
+    nExact = nExact + mySum(best(:) == 0);
+    L(r0:r1, :) = uint8(lab);
+end
+exact = nExact / (H * W);
+end
+
+function F = patchFractions(L, P, nC)
+% Fraction of pixels of each class inside every non-overlapping PxP patch.
+% The image is cropped to a multiple of P, then reshaped so each patch becomes
+% one slice; summing a slice counts its pixels (no loop over pixels needed).
+nr = myFloor(size(L, 1) / P);  nc = myFloor(size(L, 2) / P);
+L  = L(1:nr * P, 1:nc * P);
+F  = zeros(nr, nc, nC);
+for c = 1:nC
+    R = reshape(double(L == c), P, nr, P, nc);
+    F(:, :, c) = reshape(mySum(mySum(R, 1), 3), nr, nc) / (P * P);
+end
+end
+
+function p = lcgShuffle(n, seed)
+% Fisher-Yates shuffle driven by a linear congruential generator
+%   s_{k+1} = (a s_k + c) mod m,  a = 1103515245, c = 12345, m = 2^31
+p = 1:n;  s = seed;
+for i = n:-1:2
+    s = myMod(1103515245 * s + 12345, 2^31);
+    j = myFloor(s / 2^31 * i) + 1;              % uniform index in 1..i
+    t = p(i);  p(i) = p(j);  p(j) = t;
+end
+end
+
+%% =====================================================================
+%%                     TASK 3: feature engineering
+%% =====================================================================
+function [f, names] = extractFeatures(rgb)
+% 34 features in nine families. All maths is written out in the report.
+LAP_ZC_STEP = 0.02;     % a sign change counts as a Laplacian zero crossing only if the jump exceeds this
+I = double(rgb) / 255;                                  % RGB in [0,1]
+Y = 0.299 * I(:, :, 1) + 0.587 * I(:, :, 2) + 0.114 * I(:, :, 3);   % luminance (ITU-R BT.601)
+Ys = preprocess(Y);                                     % Week 3: median, then Gaussian
+
+% (1) colour statistics -------------------------------------------- 6
+cs = zeros(1, 6);
+for b = 1:3
+    v = I(:, :, b);  v = v(:);
+    cs(b)     = meanOf(v);
+    cs(b + 3) = mySqrt(meanOf((v - cs(b)).^2));
+end
+% (2) luminance moments -------------------------------------------- 4
+m = moments(Ys(:));                                     % mean, std, skewness, kurtosis
+% (3) edges (Sobel) ------------------------------------------------- 4
+Gx  = conv2same(Ys, [-1 0 1; -2 0 2; -1 0 1]);
+Gy  = conv2same(Ys, [-1 -2 -1; 0 0 0; 1 2 1]);
+mag = mySqrt(Gx.^2 + Gy.^2);
+th  = myAtan2(Gy, Gx);                                    % gradient direction
+oh  = orientationHistogram(mag, th);                    % 4 bins, magnitude-weighted
+ed  = [meanOf(mag(:)), meanOf(double(mag(:) > 0.25)), maxOf(oh), entropyOf(oh) / myLog(4)];
+% (4) Otsu threshold + morphology + shape -------------------------- 4
+t   = otsuThreshold(Ys);
+B   = Ys > t;
+sh1 = shapeOf(openBinary(B));                           % bright phase
+sh2 = shapeOf(openBinary(~B));                          % dark phase
+if sh1(2) >= sh2(2), sh = sh1; else, sh = sh2; end      % keep the more elongated phase
+mo  = [t, sh];                                          % threshold, area, elongation, compactness
+% (5) texture (GLCM) ------------------------------------------------ 5
+gl  = glcmFeatures(Ys, 8);
+% (6) frequency (2-D DFT) ------------------------------------------- 2
+fr  = fourierFeatures(Ys);
+% (7) taught thresholding and grey-scale morphology (Weeks 2 and 5) - 4
+[t1, t2] = otsu2Thresholds(Ys);                         % multi-level Otsu, 3 classes
+op  = greyDilate3(greyDilate3(greyErode3(greyErode3(Ys))));   % opening, 5x5 square
+cl  = greyErode3(greyErode3(greyDilate3(greyDilate3(Ys))));   % closing, 5x5 square
+tm  = [kapurThreshold(Ys), meanOf(double(Ys(:) > t1 & Ys(:) <= t2)), ...
+       meanOf(Ys(:) - op(:)), meanOf(cl(:) - Ys(:))];   % white / black top-hat means
+
+% (8) Laplacian (second derivative) ----------------------------------- 2
+%   L = d2Y/dx2 + d2Y/dy2 with the 4-neighbour kernel [0 1 0; 1 -4 1; 0 1 0]
+Lp  = conv2same(Ys, [0 1 0; 1 -4 1; 0 1 0]);
+zc  = (Lp(:, 1:end - 1) .* Lp(:, 2:end) < 0) & (myAbs(Lp(:, 1:end - 1) - Lp(:, 2:end)) > LAP_ZC_STEP);
+zr  = (Lp(1:end - 1, :) .* Lp(2:end, :) < 0) & (myAbs(Lp(1:end - 1, :) - Lp(2:end, :)) > LAP_ZC_STEP);
+la  = [meanOf(myAbs(Lp(:))), (mySum(zc(:)) + mySum(zr(:))) / (numel(zc) + numel(zr))];
+% (9) histogram of oriented gradients (HOG), 2x2 cells x 9 bins ------- 3
+H   = hogCells(mag, th, 2, 9);                          % 4 x 9, block-normalised (L2-Hys)
+hp  = mySum(H, 1) / (mySum(H(:)) + EPS());                    % pooled histogram
+cellMax = zeros(1, 4);  cosSim = [];
+for c = 1:4
+    cellMax(c) = maxOf(H(c, :)) / (mySum(H(c, :)) + EPS());
+    for d = c + 1:4
+        cosSim(end + 1) = (H(c, :) * H(d, :)') / (myNorm(H(c, :)) * myNorm(H(d, :)) + EPS()); %#ok<AGROW>
+    end
+end
+hg  = [entropyOf(hp) / myLog(9), meanOf(cellMax), meanOf(cosSim)];
+
+f = [cs, m, ed, mo, gl, fr, tm, la, hg];
+names = {'meanR','meanG','meanB','stdR','stdG','stdB', ...
+         'meanY','stdY','skewY','kurtY', ...
+         'gradMean','edgeDensity','orientDominance','orientEntropy', ...
+         'otsuT','phaseArea','elongation','compactness', ...
+         'glcmContrast','glcmEnergy','glcmHomogeneity','glcmEntropy','glcmCorrelation', ...
+         'lowFreqRatio','spectralAnisotropy', ...
+         'kapurT','otsu3MidShare','whiteTopHat','blackTopHat', ...
+         'lapAbsMean','lapZeroCross', ...
+         'hogEntropy','hogCellDominance','hogCellAgreement'};
+end
+
+function H = hogCells(mag, th, nCell, nBin)
+% Histogram of oriented gradients (Dalal and Triggs, 2005) on an nCell x nCell grid.
+% Unsigned direction in [0, pi), nBin bins; each pixel votes its gradient magnitude,
+% split linearly between the two nearest bin centres. The cells form one block,
+% normalised with L2-Hys: v = v/|v|, clip at 0.2, renormalise.
+a  = myMod(th, PI());  bw = PI() / nBin;
+cs = size(mag, 1) / nCell;
+H  = zeros(nCell * nCell, nBin);
+for r = 1:nCell
+    for c = 1:nCell
+        ri = (r - 1) * cs + 1:r * cs;  ci = (c - 1) * cs + 1:c * cs;
+        am = a(ri, ci);  mm = mag(ri, ci);
+        pos = am / bw - 0.5;  b0 = myFloor(pos);  fr = pos - b0;
+        b0 = myMod(b0, nBin) + 1;  b1 = myMod(b0, nBin) + 1;
+        h = zeros(1, nBin);
+        for b = 1:nBin
+            h(b) = mySum(mm(b0 == b) .* (1 - fr(b0 == b))) + mySum(mm(b1 == b) .* fr(b1 == b));
+        end
+        H((r - 1) * nCell + c, :) = h;
+    end
+end
+v = H(:);  v = v / mySqrt(mySum(v.^2) + 1e-12);
+v(v > 0.2) = 0.2;  v = v / mySqrt(mySum(v.^2) + 1e-12);
+H = reshape(v, size(H));
+end
+
+function [Ztr, Zte] = standardiseTrainTest(Ftr, Fte)
+% z-scores with the training mean and SD, applied to both sets (no test leakage)
+n = size(Ftr, 1);  mu = mySum(Ftr, 1) / n;
+sd = mySqrt(mySum((Ftr - mu).^2, 1) / (n - 1));  sd(sd < 1e-12) = 1e-12;
+Ztr = (Ftr - mu) ./ sd;  Zte = (Fte - mu) ./ sd;
+end
+
+function Ys = preprocess(Y)
+% Noise reduction exactly as in the Week 3 and Week 5 labs:
+%   3x3 median filter (symmetric padding) removes JPEG speckle but keeps edges,
+%   then the 3x3 Gaussian with sigma = sqrt(3),  K(i,j) ~ exp(-(i^2 + j^2) / (2 sigma^2)),
+%   normalised to sum 1 and applied with replicate padding (Week 4).
+sigma = mySqrt(3);
+K = zeros(3);
+for i = -1:1
+    for j = -1:1
+        K(i + 2, j + 2) = myExp(-(i^2 + j^2) / (2 * sigma^2));
+    end
+end
+K  = K / mySum(K(:));
+Ys = conv2same(median3(Y), K);
+end
+
+function M = median3(A)
+% 3x3 median filter. The 9 neighbours of every pixel are stacked as 9 images and
+% sorted with element-wise min/max compare-swaps (bubble sort); the 5th is the median.
+[h, w] = size(A);
+Ap = [A(1, :); A; A(end, :)];  Ap = [Ap(:, 1), Ap, Ap(:, end)];   % symmetric pad, width 1
+S = zeros(h, w, 9);  k = 0;
+for s = 0:2
+    for t = 0:2
+        k = k + 1;  S(:, :, k) = Ap(1 + s:h + s, 1 + t:w + t);
+    end
+end
+for i = 1:8
+    for j = 1:9 - i
+        lo = myMin(S(:, :, j), S(:, :, j + 1));  hi = myMax(S(:, :, j), S(:, :, j + 1));
+        S(:, :, j) = lo;  S(:, :, j + 1) = hi;
+    end
+end
+M = S(:, :, 5);
+end
+
+function E = greyErode3(A)
+% Grey-scale erosion, 3x3 flat square: minimum of the neighbourhood (Week 2).
+% Applying it twice equals erosion with a 5x5 square.
+[h, w] = size(A);
+Ap = [A(1, :); A; A(end, :)];  Ap = [Ap(:, 1), Ap, Ap(:, end)];
+E = inf(h, w);
+for s = 0:2
+    for t = 0:2
+        E = myMin(E, Ap(1 + s:h + s, 1 + t:w + t));
+    end
+end
+end
+
+function D = greyDilate3(A)
+% Grey-scale dilation, 3x3 flat square: maximum of the neighbourhood (Week 2).
+[h, w] = size(A);
+Ap = [A(1, :); A; A(end, :)];  Ap = [Ap(:, 1), Ap, Ap(:, end)];
+D = -inf(h, w);
+for s = 0:2
+    for t = 0:2
+        D = myMax(D, Ap(1 + s:h + s, 1 + t:w + t));
+    end
+end
+end
+
+function p = greyHistogram(Y)
+% Normalised 256-bin histogram of an image with values in [0,1].
+q = myFloor(Y(:) * 255);  n = numel(q);
+p = zeros(1, 256);
+for g = 0:255
+    p(g + 1) = mySum(q == g) / n;
+end
+end
+
+function t = kapurThreshold(Y)
+% Kapur maximum-entropy threshold (Week 5): choose k that maximises
+%   H_b(k) + H_f(k),  H_b = -sum_{g<=k} (p_g/P_b) ln(p_g/P_b),  H_f likewise above k.
+p = greyHistogram(Y);  best = -inf;  t = 0.5;
+for k = 1:255
+    Pb = mySum(p(1:k));  Pf = 1 - Pb;
+    if Pb < 1e-9 || Pf < 1e-9, continue; end
+    H = entropyOf(p(1:k) / Pb) + entropyOf(p(k + 1:end) / Pf);
+    if H > best, best = H; t = (k - 0.5) / 255; end
+end
+end
+
+function [t1, t2] = otsu2Thresholds(Y)
+% Two-level Otsu (Week 5 multi-level thresholding): over every pair k1 < k2 maximise
+% the between-class variance  sigma_B^2 = sum_c w_c (mu_c - mu_T)^2  of the 3 classes.
+% Cumulative sums give w_c and mu_c for all pairs at once.
+p = greyHistogram(Y);  lv = 0:255;
+P = zeros(1, 256);  Sm = zeros(1, 256);  a = 0;  b = 0;
+for g = 1:256
+    a = a + p(g);  b = b + lv(g) * p(g);  P(g) = a;  Sm(g) = b;
+end
+muT = Sm(end);
+[K2, K1] = myMeshgrid(1:255, 1:255);                     % k1 = last level of class 1
+w0 = P(K1);         w1 = P(K2) - P(K1);       w2 = 1 - P(K2);
+s0 = Sm(K1);        s1 = Sm(K2) - Sm(K1);     s2 = muT - Sm(K2);
+sb = s0.^2 ./ myMax(w0, 1e-12) + s1.^2 ./ myMax(w1, 1e-12) + s2.^2 ./ myMax(w2, 1e-12) - muT^2;
+sb(K2 <= K1 | w0 < 1e-9 | w1 < 1e-9 | w2 < 1e-9) = -inf;
+k = argmaxLarge(sb(:)');
+t1 = (K1(k) - 0.5) / 255;  t2 = (K2(k) - 0.5) / 255;
+end
+
+function k = argmaxLarge(v)
+% Index of the largest element of a long vector: halve it with element-wise
+% max of pairs until one value is left (fast where a scalar loop is slow).
+m = v;
+while numel(m) > 1
+    if myMod(numel(m), 2) == 1, m = [m, -inf]; end
+    m = myMax(m(1:2:end), m(2:2:end));
+end
+k = myFind(v == m, 1);
+end
+
+function O = conv2same(A, K)
+% 2-D convolution, output the same size as A, replicate padding (Week 4):
+%   O(x,y) = sum_s sum_t K(s,t) * A(x - s, y - t)
+[h, w] = size(A);  k = (size(K, 1) - 1) / 2;
+Ap = [myRepmat(A(1, :), k, 1); A; myRepmat(A(end, :), k, 1)];
+Ap = [myRepmat(Ap(:, 1), 1, k), Ap, myRepmat(Ap(:, end), 1, k)];
+Kf = K(end:-1:1, end:-1:1);                    % flip kernel = true convolution
+O  = zeros(h, w);
+for s = 1:size(K, 1)
+    for t = 1:size(K, 2)
+        O = O + Kf(s, t) * Ap(s:s + h - 1, t:t + w - 1);
+    end
+end
+end
+
+function m = moments(v)
+% mean, standard deviation, skewness, kurtosis (population moments)
+mu = meanOf(v);  d = v - mu;
+s  = mySqrt(meanOf(d.^2));
+if s < 1e-12, m = [mu 0 0 3]; return; end
+m  = [mu, s, meanOf(d.^3) / s^3, meanOf(d.^4) / s^4];
+end
+
+function h = orientationHistogram(mag, th)
+% Edge orientation folded to [0, pi) and binned at 0, 45, 90, 135 degrees,
+% each pixel weighted by its gradient magnitude; histogram sums to 1.
+a  = myMod(th, PI());
+bn = myMod(myFloor((a + PI() / 8) / (PI() / 4)), 4) + 1;
+h  = zeros(1, 4);
+for b = 1:4
+    h(b) = mySum(mag(bn == b));
+end
+h = h / (mySum(h) + EPS());
+end
+
+function t = otsuThreshold(Y)
+% Otsu: choose t that minimises the within-class variance (Week 5)
+%   sigma_W^2(t) = w_b(t) sigma_b^2(t) + w_f(t) sigma_f^2(t)
+q = myFloor(Y(:) * 255);  n = numel(q);
+p = zeros(1, 256);
+for g = 0:255
+    p(g + 1) = mySum(q == g) / n;
+end
+lv = 0:255;  bestW = inf;  t = 0.5;
+for k = 1:255
+    wb = mySum(p(1:k));  wf = 1 - wb;
+    if wb < 1e-9 || wf < 1e-9, continue; end
+    mb = mySum(lv(1:k) .* p(1:k)) / wb;
+    mf = mySum(lv(k + 1:end) .* p(k + 1:end)) / wf;
+    vb = mySum(((lv(1:k) - mb).^2) .* p(1:k)) / wb;
+    vf = mySum(((lv(k + 1:end) - mf).^2) .* p(k + 1:end)) / wf;
+    sw = wb * vb + wf * vf;
+    if sw < bestW, bestW = sw; t = (k - 0.5) / 255; end
+end
+end
+
+function B = openBinary(B)
+% Morphological opening = erosion then dilation with a 3x3 square (Week 2)
+B = dilate3(erode3(B));
+end
+
+function E = erode3(B)
+[h, w] = size(B);  Bp = true(h + 2, w + 2);  Bp(2:h + 1, 2:w + 1) = B;
+E = true(h, w);
+for s = 0:2
+    for t = 0:2
+        E = E & Bp(1 + s:h + s, 1 + t:w + t);
+    end
+end
+end
+
+function Dl = dilate3(B)
+[h, w] = size(B);  Bp = false(h + 2, w + 2);  Bp(2:h + 1, 2:w + 1) = B;
+Dl = false(h, w);
+for s = 0:2
+    for t = 0:2
+        Dl = Dl | Bp(1 + s:h + s, 1 + t:w + t);
+    end
+end
+end
+
+function sh = shapeOf(B)
+% Region shape of a binary phase:
+%   area        A = share of pixels in the phase
+%   elongation  = sqrt(l1 / l2), l1 >= l2 eigenvalues of the 2x2 coordinate covariance
+%   compactness = 4 pi A_px / Perim^2 (1 = disc, small = thin or ragged)
+[r, c] = myFind2(B);
+n = numel(r);
+if n < 3, sh = [0, 1, 0]; return; end
+mr = meanOf(r);  mc = meanOf(c);
+a = meanOf((r - mr).^2);  b = meanOf((r - mr) .* (c - mc));  d = meanOf((c - mc).^2);
+root = mySqrt(((a - d) / 2)^2 + b^2);
+l1 = (a + d) / 2 + root;  l2 = (a + d) / 2 - root;
+el = mySqrt(l1 / myMax(l2, 1e-6));
+perim = mySum(mySum(B & ~erode3(B)));                         % boundary pixels
+sh = [n / numel(B), myMin(el, 50), 4 * PI() * n / myMax(perim, 1)^2];
+end
+
+function g = glcmFeatures(Y, Lv)
+% Grey-level co-occurrence matrix, Lv levels, offsets 0, 45, 90, 135 degrees,
+% made symmetric and normalised; then Haralick-style statistics.
+q = myMin(myFloor(Y * Lv), Lv - 1) + 1;
+[h, w] = size(q);
+offs = [0 1; -1 1; -1 0; -1 -1];
+Pm = zeros(Lv);
+for o = 1:4
+    dr = offs(o, 1);  dc = offs(o, 2);
+    r1 = myMax(1, 1 - dr):myMin(h, h - dr);  c1 = myMax(1, 1 - dc):myMin(w, w - dc);
+    a  = q(r1, c1);  b = q(r1 + dr, c1 + dc);
+    idx = (a(:) - 1) * Lv + b(:);
+    for v = 1:Lv * Lv
+        Pm(v) = Pm(v) + mySum(idx == v);
+    end
+end
+Pm = Pm + Pm';  Pm = Pm / mySum(Pm(:));
+[J, Ii] = myMeshgrid(1:Lv, 1:Lv);   % note: Pm(v) fills column-major, symmetric anyway
+mi = mySum(mySum(Ii .* Pm));  mj = mySum(mySum(J .* Pm));
+si = mySqrt(mySum(mySum((Ii - mi).^2 .* Pm)));  sj = mySqrt(mySum(mySum((J - mj).^2 .* Pm)));
+nz = Pm(Pm > 0);
+g = [mySum(mySum((Ii - J).^2 .* Pm)), ...                       % contrast
+     mySum(mySum(Pm.^2)), ...                                   % energy
+     mySum(mySum(Pm ./ (1 + myAbs(Ii - J)))), ...                 % homogeneity
+     -mySum(nz .* myLog(nz)), ...                               % entropy
+     mySum(mySum((Ii - mi) .* (J - mj) .* Pm)) / myMax(si * sj, 1e-12)];   % correlation
+end
+
+function Sp = dftPower(Y)
+% |F|^2 of the 2-D DFT F = W (Y - mean) W.',  W(k,n) = e^(-2 pi i k n / N).
+% With C = cos(2 pi k n / N) and S = sin(2 pi k n / N), W = C - iS, so
+%   real(F) = C Y C' - S Y S'  and  imag(F) = -(C Y S' + S Y C'),
+% and every step stays in real numbers. k n is reduced mod N first, so each
+% angle lies in [0, 2 pi).
+N = size(Y, 1);  n = 0:N - 1;
+[Sn, Cn] = mySinCos(2 * PI() * myMod((n') * n, N) / N);
+Y0 = Y - meanOf(Y(:));
+Fr = Cn * Y0 * Cn.' - Sn * Y0 * Sn.';
+Fi = -(Cn * Y0 * Sn.' + Sn * Y0 * Cn.');
+Sp = Fr .^ 2 + Fi .^ 2;
+end
+
+function fr = fourierFeatures(Y)
+% lowFreqRatio       = energy with radius <= N/8 / total energy (DC removed)
+% spectralAnisotropy = largest share of energy in one 45-degree direction sector
+N = size(Y, 1);  n = 0:N - 1;
+Sp = dftPower(Y);
+u = myMod(n + N / 2, N) - N / 2;                 % signed frequency index
+[U, V] = myMeshgrid(u, u);
+rad = mySqrt(U.^2 + V.^2);
+tot = mySum(Sp(:)) + EPS();
+ang = myMod(myAtan2(V, U), PI());
+sec = myMod(myFloor((ang + PI() / 8) / (PI() / 4)), 4) + 1;
+e = zeros(1, 4);
+for b = 1:4
+    e(b) = mySum(Sp(sec == b & rad > 0));
+end
+fr = [mySum(Sp(rad <= N / 8)) / tot, maxOf(e / (mySum(e) + EPS()))];
+end
+
+%% =====================================================================
+%%                   statistics helpers (hand-written)
+%% =====================================================================
+function mu = meanOf(v)
+mu = mySum(v(:)) / numel(v);
+end
+
+function [m, idx] = maxOf(v)
+m = v(1);  idx = 1;
+for k = 2:numel(v)
+    if v(k) > m, m = v(k); idx = k; end
+end
+end
+
+function H = entropyOf(p)
+p = p(p > 0);  H = -mySum(p .* myLog(p));
+end
+
+function s = mySort(x)
+% Bottom-up merge sort, ascending.
+x = x(:)';  n = numel(x);  w = 1;
+while w < n
+    out = x;
+    for lo = 1:2 * w:n
+        mid = myMin(lo + w - 1, n);  hi = myMin(lo + 2 * w - 1, n);
+        i = lo;  j = mid + 1;  k = lo;
+        while i <= mid && j <= hi
+            if x(i) <= x(j), out(k) = x(i); i = i + 1; else, out(k) = x(j); j = j + 1; end
+            k = k + 1;
+        end
+        while i <= mid, out(k) = x(i); i = i + 1; k = k + 1; end
+        while j <= hi,  out(k) = x(j); j = j + 1; k = k + 1; end
+    end
+    x = out;  w = 2 * w;
+end
+s = x;
+end
+
+function q = quantileOf(sorted, p)
+% Linear-interpolated quantile of an already sorted vector.
+n = numel(sorted);  h = (n - 1) * p + 1;
+lo = myFloor(h);  hi = myMin(lo + 1, n);
+q = sorted(lo) + (h - lo) * (sorted(hi) - sorted(lo));
+end
+
+function out = describe(v)
+% [mean median std skewness kurtosis min max], std with n-1
+v = v(:);  n = numel(v);  s = mySort(v);
+mu = meanOf(v);  d = v - mu;
+sd = mySqrt(mySum(d.^2) / (n - 1));
+m2 = meanOf(d.^2);
+out = [mu, quantileOf(s, 0.5), sd, meanOf(d.^3) / m2^1.5, meanOf(d.^4) / m2^2, s(1), s(end)];
+end
+
+function d = cohenD(a, b)
+% Effect size: difference of means over the pooled standard deviation
+na = numel(a);  nb = numel(b);
+va = mySum((a - meanOf(a)).^2) / (na - 1);  vb = mySum((b - meanOf(b)).^2) / (nb - 1);
+d = (meanOf(a) - meanOf(b)) / mySqrt(((na - 1) * va + (nb - 1) * vb) / (na + nb - 2));
+end
+
+function [t, df, lp, lo, hi] = welchT(a, b)
+% Welch two-sample t-test (unequal variances), two-sided.
+%   t  = (mean_a - mean_b) / se,   se = sqrt(s_a^2/n_a + s_b^2/n_b)
+%   df = se^4 / ((s_a^2/n_a)^2/(n_a-1) + (s_b^2/n_b)^2/(n_b-1))   (Welch-Satterthwaite)
+%   95 % CI of the difference = diff +/- t_{0.975,df} * se
+na = numel(a);  nb = numel(b);
+va = mySum((a - meanOf(a)).^2) / (na - 1);  vb = mySum((b - meanOf(b)).^2) / (nb - 1);
+se = mySqrt(va / na + vb / nb);
+dm = meanOf(a) - meanOf(b);
+t  = dm / se;
+df = (va / na + vb / nb)^2 / ((va / na)^2 / (na - 1) + (vb / nb)^2 / (nb - 1));
+lp = log10TwoSidedT(t, df);
+tc = tCritical(0.05, df);
+lo = dm - tc * se;  hi = dm + tc * se;
+end
+
+function lp = log10TwoSidedT(t, df)
+% Two-sided p-value of Student's t as log10:  p = I_x(df/2, 1/2),  x = df/(df + t^2),
+% where I is the regularised incomplete beta function. Logs avoid underflow for huge |t|.
+x = df / (df + t^2);  a = df / 2;  b = 0.5;
+if x < (a + 1) / (a + b + 2)
+    lI = logGamma(a + b) - logGamma(a) - logGamma(b) + a * myLog(x) + b * myLog(1 - x) + ...
+         myLog(betaCF(x, a, b) / a);
+else
+    bt = myExp(logGamma(a + b) - logGamma(a) - logGamma(b) + a * myLog(x) + b * myLog(1 - x));
+    lI = myLog(myMax(1 - bt * betaCF(1 - x, b, a) / b, 1e-300));
+end
+lp = lI / myLog(10);
+end
+
+function h = betaCF(x, a, b)
+% Continued fraction for the incomplete beta function (modified Lentz method).
+tiny = 1e-300;  qab = a + b;  qap = a + 1;  qam = a - 1;
+c = 1;  d = 1 - qab * x / qap;
+if myAbs(d) < tiny, d = tiny; end
+d = 1 / d;  h = d;
+for m = 1:500
+    m2 = 2 * m;
+    aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;  if myAbs(d) < tiny, d = tiny; end
+    c = 1 + aa / c;  if myAbs(c) < tiny, c = tiny; end
+    d = 1 / d;  h = h * d * c;
+    aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;  if myAbs(d) < tiny, d = tiny; end
+    c = 1 + aa / c;  if myAbs(c) < tiny, c = tiny; end
+    d = 1 / d;  del = d * c;  h = h * del;
+    if myAbs(del - 1) < 1e-15, break; end
+end
+end
+
+function g = logGamma(x)
+% log Gamma(x), x > 0, by the Lanczos approximation (g = 5, six terms; Press et al., 2007),
+% relative error below 2e-10.
+c = [76.18009172947146, -86.50532032941677, 24.01409824083091, ...
+     -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5];
+tmp = x + 5.5;  tmp = tmp - (x + 0.5) * myLog(tmp);
+ser = 1.000000000190015;
+for j = 1:6, ser = ser + c(j) / (x + j); end
+g = -tmp + myLog(2.5066282746310005 * ser / x);
+end
+
+function le = logErfc(x)
+% log erfc(x) for x >= 0 by the Chebyshev-fitted formula of Press et al. (2007),
+% erfc(x) = u exp(-x^2 - 1.26551223 + u(1.00002368 + ...)),  u = 1/(1 + x/2),
+% relative error below 1.2e-7. Working in logs keeps tiny tails (p ~ 1e-100) from underflowing.
+u = 1 / (1 + 0.5 * x);
+c = [-1.26551223, 1.00002368, 0.37409196, 0.09678418, -0.18628806, ...
+     0.27886807, -1.13520398, 1.48851587, -0.82215223, 0.17087277];
+pol = c(10);
+for j = 9:-1:1, pol = c(j) + u * pol; end
+le = myLog(u) - x ^ 2 + pol;
+end
+
+function tc = tCritical(alpha, df)
+% t value whose two-sided p equals alpha, found by bisection on the p-value.
+lo = 0;  hi = 100;
+for it = 1:200
+    mid = (lo + hi) / 2;
+    if 10^log10TwoSidedT(mid, df) > alpha, lo = mid; else, hi = mid; end
+end
+tc = (lo + hi) / 2;
+end
+
+function [U, z, lp, rb] = mannWhitney(a, b)
+% Mann-Whitney U test (two-sided), normal approximation with tie correction.
+%   U = R_a - n_a(n_a+1)/2,  z = (U - n_a n_b/2) / sigma_U,
+%   sigma_U^2 = n_a n_b/12 * ((n+1) - sum(t^3 - t)/(n(n-1)))
+%   rank-biserial r = 2U/(n_a n_b) - 1  (effect size, -1..1)
+na = numel(a);  nb = numel(b);  n = na + nb;
+[s, idx] = mySortIdx([a(:); b(:)]);
+r = zeros(1, n);  tieSum = 0;  i = 1;
+while i <= n                                  % average ranks over runs of ties
+    j = i;
+    while j < n && s(j + 1) == s(i), j = j + 1; end
+    r(idx(i:j)) = (i + j) / 2;
+    tl = j - i + 1;  tieSum = tieSum + tl^3 - tl;
+    i = j + 1;
+end
+U  = mySum(r(1:na)) - na * (na + 1) / 2;
+sg = mySqrt(na * nb / 12 * ((n + 1) - tieSum / (n * (n - 1))));
+z  = (U - na * nb / 2) / sg;
+lp = logErfc(myAbs(z) / mySqrt(2)) / myLog(10);    % two-sided normal tail, p = erfc(|z|/sqrt 2)
+rb = 2 * U / (na * nb) - 1;
+end
+
+function [x, idx] = mySortIdx(x)
+% Bottom-up merge sort (ascending) that also returns the original positions.
+x = x(:)';  n = numel(x);  idx = 1:n;  w = 1;
+while w < n
+    ox = x;  oi = idx;
+    for lo = 1:2 * w:n
+        mid = myMin(lo + w - 1, n);  hi = myMin(lo + 2 * w - 1, n);
+        i = lo;  j = mid + 1;  k = lo;
+        while i <= mid && j <= hi
+            if x(i) <= x(j), ox(k) = x(i); oi(k) = idx(i); i = i + 1;
+            else, ox(k) = x(j); oi(k) = idx(j); j = j + 1; end
+            k = k + 1;
+        end
+        while i <= mid, ox(k) = x(i); oi(k) = idx(i); i = i + 1; k = k + 1; end
+        while j <= hi,  ox(k) = x(j); oi(k) = idx(j); j = j + 1; k = k + 1; end
+    end
+    x = ox;  idx = oi;  w = 2 * w;
+end
+end
+
+function s = pText(lp)
+% Format a log10 p-value for a plot label.
+if lp < -300, s = '< 1e-300'; else, s = sprintf('= %.1e', 10^lp); end
+end
+
+function Z = zscore(F)
+% Standardise every column: z = (x - mu) / sigma
+Z = zeros(size(F));
+for j = 1:size(F, 2)
+    v = F(:, j);  mu = meanOf(v);  sd = mySqrt(mySum((v - mu).^2) / (numel(v) - 1));
+    Z(:, j) = (v - mu) / myMax(sd, 1e-12);
+end
+end
+
+function [V, lam] = jacobiEig(A)
+% Cyclic Jacobi rotations diagonalise a symmetric matrix: A = V diag(lam) V'
+n = size(A, 1);  V = myEye(n);
+for sweep = 1:100
+    off = 0;
+    for p = 1:n - 1
+        for q = p + 1:n
+            off = off + A(p, q)^2;
+        end
+    end
+    if off < 1e-22, break; end
+    for p = 1:n - 1
+        for q = p + 1:n
+            if myAbs(A(p, q)) < 1e-15, continue; end
+            theta = (A(q, q) - A(p, p)) / (2 * A(p, q));
+            t = 1 / (myAbs(theta) + mySqrt(theta^2 + 1));
+            if theta < 0, t = -t; end
+            c = 1 / mySqrt(t^2 + 1);  s = t * c;
+            Jr = myEye(n);  Jr(p, p) = c;  Jr(q, q) = c;  Jr(p, q) = s;  Jr(q, p) = -s;
+            A = Jr' * A * Jr;  V = V * Jr;
+        end
+    end
+end
+lam = zeros(n, 1);
+for k = 1:n, lam(k) = A(k, k); end
+end
+
+function order = descendingOrder(v)
+% Indices that sort v from largest to smallest (selection sort).
+n = numel(v);  order = 1:n;  v = v(:)';
+for i = 1:n - 1
+    [~, k] = maxOf(v(i:n));  k = k + i - 1;
+    t = v(i); v(i) = v(k); v(k) = t;
+    t = order(i); order(i) = order(k); order(k) = t;
+end
+end
+
+function [x, d] = kde(v, nGrid)
+% Gaussian kernel density estimate, Silverman bandwidth h = 1.06 sigma n^(-1/5)
+v = v(:);  n = numel(v);
+sd = mySqrt(mySum((v - meanOf(v)).^2) / (n - 1));
+h = myMax(1.06 * sd * n^(-1 / 5), 1e-9);
+s = mySort(v);
+x = myLinspace(s(1), s(end), nGrid);
+d = zeros(1, nGrid);
+for k = 1:nGrid
+    d(k) = mySum(myExp(-0.5 * ((x(k) - v) / h).^2)) / (n * h * mySqrt(2 * PI()));
+end
+end
+
+%% =====================================================================
+%%                     TASK 5: figures
+%% =====================================================================
+function saveFig(fig, folder, name)
+print(fig, fullfile(folder, [name '.png']), '-dpng', '-r150');
+close(fig);
+end
+
+function plotDataset(dataDir, out, cand, sel, y, COL6, NAMES6, pixCount, pureCount, P)
+% Fig 1: example image, its mask, and the patches taken from it.
+% Fig 2: class pixel share and pure-patch availability.
+imgId = mode1(cand(sel, 1));
+I = imread(fullfile(dataDir, 'images', sprintf('image%04d.jpg', imgId)));
+M = imread(fullfile(dataDir, 'masks',  sprintf('mask%04d.png',  imgId)));
+fig = figure('visible', 'off', 'position', [50 50 1400 620]);
+subplot(1, 2, 1); image(I); axis image off; hold on;
+title(sprintf('Image %04d with sampled patches (cyan = road, purple = building)', imgId));
+for j = 1:numel(sel)
+    if cand(sel(j), 1) ~= imgId, continue; end
+    if y(j) == 1, ec = COL6(3, :) / 255; else, ec = [0.75 0.35 1]; end
+    rectangle('position', [cand(sel(j), 3), cand(sel(j), 2), P, P], 'edgecolor', ec, 'linewidth', 1.5);
+end
+subplot(1, 2, 2); image(M); axis image off; title('Ground-truth mask');
+hold on;
+for c = 1:6
+    plot(nan, nan, 's', 'markersize', 12, 'markerfacecolor', COL6(c, :) / 255, ...
+         'markeredgecolor', 'k');
+end
+legend(NAMES6, 'location', 'eastoutside');
+saveFig(fig, out, 'fig1_example_image_mask');
+
+fig = figure('visible', 'off', 'position', [50 50 1300 480]);
+subplot(1, 2, 1);
+share = 100 * pixCount / mySum(pixCount);
+colourBars(share, COL6 / 255);
+set(gca, 'xticklabel', NAMES6);  ylabel('Share of labelled pixels (%)');
+title('Pixel share per class (202 valid masks)');
+for c = 1:6, text(c, share(c) + 1, sprintf('%.1f%%', share(c)), 'horizontalalignment', 'center'); end
+subplot(1, 2, 2);
+colourBars(myLog10(myMax(pureCount, 1)), COL6 / 255);  ylim([0 6]);
+set(gca, 'xticklabel', NAMES6);  ylabel('log_{10}(number of pure 64x64 patches)');
+title('Pure patches available (\geq 60% one class)');
+for c = 1:6, text(c, myLog10(myMax(pureCount(c), 1)) + 0.12, sprintf('%d', pureCount(c)), 'horizontalalignment', 'center'); end
+saveFig(fig, out, 'fig2_class_balance');
+end
+
+function colourBars(v, colours)
+% one filled rectangle per class, each in its mask colour
+hold on;
+for c = 1:numel(v)
+    fill([c - 0.35, c + 0.35, c + 0.35, c - 0.35], [0 0 v(c) v(c)], colours(c, :), 'edgecolor', 'k');
+end
+set(gca, 'xtick', 1:numel(v));  xlim([0.4 numel(v) + 0.6]);
+end
+
+function u = uniqueInts(v)
+% sorted distinct values of a vector of positive integers (counting method)
+seen = false(1, myMax(v));  seen(v) = true;  u = myFind(seen);
+end
+
+function m = mode1(v)
+% most frequent value of a vector of positive integers
+cnt = zeros(1, myMax(v));
+for k = 1:numel(v), cnt(v(k)) = cnt(v(k)) + 1; end
+[~, m] = maxOf(cnt);
+end
+
+function plotSamples(X, y, out)
+% Fig 3: 10 random road and 10 random building patches.
+ir = myFind(y == 1);  ib = myFind(y == 0);
+fig = figure('visible', 'off', 'position', [50 50 1300 300]);
+for k = 1:10
+    subplot(2, 10, k);      image(X(:, :, :, ir(k * 7)));  axis image off;
+    if k == 1, title('Road'); end
+    subplot(2, 10, 10 + k); image(X(:, :, :, ib(k * 7)));  axis image off;
+    if k == 1, title('Building'); end
+end
+saveFig(fig, out, 'fig3_sample_patches');
+end
+
+function plotHistograms(X, y, out, cr, cb)
+% Fig 4: pixel-intensity distributions per class for R, G, B and luminance.
+ch = {'Red', 'Green', 'Blue', 'Luminance Y'};
+fig = figure('visible', 'off', 'position', [50 50 1300 330]);
+D = double(X) / 255;
+Yl = 0.299 * D(:, :, 1, :) + 0.587 * D(:, :, 2, :) + 0.114 * D(:, :, 3, :);
+for b = 1:4
+    subplot(1, 4, b); hold on;
+    for k = [1 0]
+        if b < 4, v = D(:, :, b, y == k); else, v = Yl(:, :, 1, y == k); end
+        v = myFloor(v(:) * 31.999);
+        h = zeros(1, 32);
+        for g = 0:31, h(g + 1) = mySum(v == g); end
+        h = h / mySum(h);
+        xs = ((0:31) + 0.5) / 32;
+        if k == 1, c = cr; else, c = cb; end
+        fill([xs(1) xs xs(end)], [0 h 0], c, 'facealpha', 0.45, 'edgecolor', c);
+    end
+    title(ch{b}); xlabel('Intensity (0-1)'); ylabel('Probability'); xlim([0 1]);
+    if b == 1, legend({'Road', 'Building'}); end
+end
+saveFig(fig, out, 'fig4_intensity_histograms');
+end
+
+function plotPipeline(X, y, out)
+% Fig 5: the feature-engineering pipeline on one road and one building patch.
+ir = myFind(y == 1);  ib = myFind(y == 0);
+ids = [ir(3), ib(3)];
+lab = {'Road', 'Building'};
+fig = figure('visible', 'off', 'position', [50 50 1900 440]);
+cols = {'RGB patch', 'Median + Gaussian Y', 'Sobel magnitude', '|Laplacian|', 'Otsu binary', ...
+        'Opened (3x3)', 'Black top-hat', 'log |DFT| (centred)', 'GLCM (8 levels)', 'HOG 2x2 cells x 9 bins'};
+for r = 1:2
+    I = double(X(:, :, :, ids(r))) / 255;
+    Y = 0.299 * I(:, :, 1) + 0.587 * I(:, :, 2) + 0.114 * I(:, :, 3);
+    Ys = preprocess(Y);
+    TH = greyErode3(greyErode3(greyDilate3(greyDilate3(Ys)))) - Ys;
+    Gx = conv2same(Ys, [-1 0 1; -2 0 2; -1 0 1]);  Gy = conv2same(Ys, [-1 -2 -1; 0 0 0; 1 2 1]);
+    B = Ys > otsuThreshold(Ys);
+    N = size(Ys, 1);
+    F = mySqrt(dftPower(Ys));
+    F = F([N / 2 + 1:N, 1:N / 2], [N / 2 + 1:N, 1:N / 2]);
+    q = myMin(myFloor(Ys * 8), 7) + 1;  G = zeros(8);
+    a = q(:, 1:end - 1);  b = q(:, 2:end);
+    for k = 1:numel(a), G(a(k), b(k)) = G(a(k), b(k)) + 1; end
+    Lp = myAbs(conv2same(Ys, [0 1 0; 1 -4 1; 0 1 0]));
+    Hg = hogCells(mySqrt(Gx.^2 + Gy.^2), myAtan2(Gy, Gx), 2, 9);          % rows = cells, cols = bins
+    panels = {X(:, :, :, ids(r)), Ys, mySqrt(Gx.^2 + Gy.^2), Lp, B, openBinary(B), TH, myLog(1 + F), G + G', Hg};
+    for c = 1:10
+        subplot(2, 10, (r - 1) * 10 + c);
+        if c == 1, image(panels{c}); else, imagesc(panels{c}); end
+        if c == 10, axis normal off; else, axis image off; end
+        colormap(gray);
+        if r == 1, title(cols{c}, 'fontsize', 9); end
+        if c == 1, text(-20, 32, lab{r}, 'rotation', 90, 'horizontalalignment', 'center', 'fontweight', 'bold'); end
+    end
+end
+saveFig(fig, out, 'fig5_feature_pipeline');
+end
+
+function plotViolins(FEAT, y, names, D, LPT, LPU, out, cr, cb)
+% Fig 6: violin + box + median + mean for the 8 features with the largest |Cohen's d|,
+% titled with the effect size and the Welch t and Mann-Whitney p-values.
+order = descendingOrder(myAbs(D));
+top = order(1:8);
+fig = figure('visible', 'off', 'position', [50 50 1400 640]);
+for s = 1:8
+    f = top(s);
+    subplot(2, 4, s); hold on;
+    for k = 1:2
+        v = FEAT(y == (k == 1), f);
+        if k == 1, c = cr; else, c = cb; end
+        [xg, d] = kde(v, 80);
+        w = 0.38 * d / myMax(d);
+        fill([k - w, k + w(end:-1:1)], [xg, xg(end:-1:1)], c, 'facealpha', 0.45, 'edgecolor', c);
+        sv = mySort(v);
+        q1 = quantileOf(sv, 0.25);  q2 = quantileOf(sv, 0.5);  q3 = quantileOf(sv, 0.75);
+        patch([k - 0.06, k + 0.06, k + 0.06, k - 0.06], [q1 q1 q3 q3], 'w', 'edgecolor', 'k');
+        plot([k - 0.06, k + 0.06], [q2 q2], 'k', 'linewidth', 2);
+        plot(k, meanOf(v), 'kd', 'markerfacecolor', 'y', 'markersize', 5);
+    end
+    set(gca, 'xtick', [1 2], 'xticklabel', {'Road', 'Building'});  xlim([0.4 2.6]);
+    title({sprintf('%s   (d = %.2f)', names{f}, D(f)), ...
+           sprintf('Welch p %s,  M-W p %s', pText(LPT(f)), pText(LPU(f)))}, ...
+          'interpreter', 'none', 'fontsize', 9);
+end
+saveFig(fig, out, 'fig6_feature_violins');
+end
+
+function plotCorrelation(C, names, out)
+% Fig 7: feature correlation heat map (motivates PCA / feature selection).
+fig = figure('visible', 'off', 'position', [50 50 900 800]);
+imagesc(C, [-1 1]); axis image;
+n = 64;  t = myLinspace(0, 1, n)';
+colormap([[t; ones(n, 1)], [t; 1 - t], [ones(n, 1); 1 - t]]);   % blue-white-red
+set(gca, 'xtick', 1:numel(names), 'ytick', 1:numel(names), 'fontsize', 8);
+lbl = cell(1, numel(names));
+for k = 1:numel(names), lbl{k} = sprintf('%d %s', k, names{k}); end
+set(gca, 'yticklabel', lbl);  xlabel('Feature number');
+set(gca, 'position', [0.22 0.1 0.6 0.8]);
+colorbar('position', [0.88 0.1 0.03 0.8]);
+title(sprintf('Correlation between the %d engineered features', numel(names)));
+saveFig(fig, out, 'fig7_feature_correlation');
+end
+
+function plotPCA(PC, ex, y, pOut, out, cr, cb)
+% Fig 8: scree + 2-D PC scatter.  Fig 9: 3-D PC scatter (overlap in one view).
+fig = figure('visible', 'off', 'position', [50 50 1300 500]);
+subplot(1, 2, 1);
+cum = zeros(size(ex));  acc = 0;
+for k = 1:numel(ex), acc = acc + ex(k); cum(k) = acc; end
+bar(100 * ex(1:10), 'facecolor', [0.12 0.44 0.55]); hold on;
+plot(1:10, 100 * cum(1:10), 'o-', 'color', [0.99 0.64 0.07], 'linewidth', 2);
+xlabel('Principal component'); ylabel('Variance explained (%)');
+legend({'Each PC', 'Cumulative'}, 'location', 'east'); title('PCA scree plot');
+subplot(1, 2, 2); hold on;
+scatter(PC(y == 0, 1), PC(y == 0, 2), 14, cb, 'filled', 'markerfacealpha', 0.5);
+scatter(PC(y == 1, 1), PC(y == 1, 2), 14, cr, 'filled', 'markerfacealpha', 0.6);
+xlabel(sprintf('PC1 (%.1f%%)', 100 * ex(1))); ylabel(sprintf('PC2 (%.1f%%)', 100 * ex(2)));
+legend({'Building', 'Road'}); title('Patches in PC1-PC2 space');
+saveFig(fig, out, 'fig8_pca_2d');
+
+% Fig 9 encodes five variables in one 3-D view: PC1-PC3 (position), class (colour),
+% model confidence |2 P(road) - 1| (marker size); rings mark the class centroids.
+fig = figure('visible', 'off', 'position', [50 50 900 750]); hold on;
+conf = myAbs(2 * pOut - 1);
+for cls = [0 1]
+    m = y == cls;
+    if cls == 1, c = cr; else, c = cb; end
+    scatter3(PC(m, 1), PC(m, 2), PC(m, 3), 4 + 34 * conf(m), c, 'filled', 'markerfacealpha', 0.35);
+end
+lbl = {'building centroid', 'road centroid'};
+for cls = [0 1]
+    m = y == cls;
+    if cls == 1, c = cr; else, c = cb; end
+    ctr = [meanOf(PC(m, 1)), meanOf(PC(m, 2)), meanOf(PC(m, 3))];
+    scatter3(ctr(1), ctr(2), ctr(3), 420, c, 'filled', 'markeredgecolor', 'k', 'linewidth', 2.5);
+    if cls == 1, ha = 'right'; else, ha = 'left'; end         % road label left, building right
+    text(ctr(1), ctr(2), ctr(3) + 3.5, lbl{cls + 1}, 'fontweight', 'bold', 'fontsize', 11, ...
+         'horizontalalignment', ha, 'backgroundcolor', 'w', 'edgecolor', c);
+end
+xlabel(sprintf('PC1 (%.1f%%)', 100 * ex(1))); ylabel(sprintf('PC2 (%.1f%%)', 100 * ex(2)));
+zlabel(sprintf('PC3 (%.1f%%)', 100 * ex(3)));
+legend({'Building', 'Road'}, 'location', 'northeast');
+grid on; view(25, 24);                                  % looks across the PC1-PC2 class axis
+title({'3-D feature space: first three principal components', ...
+       'marker size = model confidence |2P(road) - 1| (out-of-fold)'});
+saveFig(fig, out, 'fig9_pca_3d');
+end
+
+function plotViolinsOneAxis(FEAT, y, names, D, LPT, LPU, out, cr, cb)
+% Fig 11: the 8 features with the largest |Cohen's d| on ONE axis. Each feature is
+% rescaled by its own z-score, z = (x - mu)/sigma, so different units share a scale.
+% Split violins (road left, building right), IQR box, median bar, mean diamond,
+% and the effect size and the larger of the two test p-values above each pair.
+Z = zscore(FEAT);
+order = descendingOrder(myAbs(D));  top = order(1:8);
+fig = figure('visible', 'off', 'position', [50 50 1500 620]); hold on;
+plot([0.4 8.6], [0 0], ':', 'color', [0.6 0.6 0.6]);
+for s = 1:8
+    f = top(s);
+    for k = 1:2                                   % k = 1 road (left), 2 building (right)
+        v = Z(y == (k == 1), f);
+        v = v(myAbs(v) <= 4);                       % clip extreme tails for the plot only
+        if k == 1, c = cr; side = -1; else, c = cb; side = 1; end
+        [xg, d] = kde(v, 80);
+        w = 0.42 * d / maxOf(d);
+        fill([s + 0 * w, s + side * w(end:-1:1)], [xg, xg(end:-1:1)], c, ...
+             'facealpha', 0.7, 'edgecolor', c);
+        sv = mySort(v);
+        q1 = quantileOf(sv, 0.25);  q2 = quantileOf(sv, 0.5);  q3 = quantileOf(sv, 0.75);
+        xc = s + side * 0.1;
+        patch([xc - 0.04, xc + 0.04, xc + 0.04, xc - 0.04], [q1 q1 q3 q3], 'w', 'edgecolor', 'k');
+        plot([xc - 0.04, xc + 0.04], [q2 q2], 'k', 'linewidth', 2);
+        plot(xc, meanOf(v), 'kd', 'markerfacecolor', 'y', 'markersize', 6);
+    end
+    lp = LPT(f);  if LPU(f) > lp, lp = LPU(f); end          % report the weaker test
+    text(s, 4.55, sprintf('d = %+.2f', D(f)), 'horizontalalignment', 'center', ...
+         'fontweight', 'bold', 'fontsize', 10);
+    text(s, 4.15, sprintf('p < 1e%d', -myFloor(-lp)), 'horizontalalignment', 'center', 'fontsize', 9);
+end
+set(gca, 'xtick', 1:8, 'xticklabel', names(top), 'fontsize', 10);
+xlim([0.4 8.6]);  ylim([-4.2 5]);  ylabel('z-score  (x - \mu) / \sigma');
+h1 = fill(nan, nan, cr);  h2 = fill(nan, nan, cb);
+legend([h1 h2], {'Road (left half)', 'Building (right half)'}, 'location', 'southeast');
+title('Top 8 features on one axis: box = IQR, bar = median, diamond = mean, d = Cohen''s d');
+saveFig(fig, out, 'fig11_violins_one_axis');
+end
+
+function [fpr, tpr, auc] = rocCurve(p, y)
+% ROC curve: sort scores from high to low and step the threshold down,
+% TPR = TP/P, FPR = FP/N; AUC by the trapezoid rule. Tied scores share one
+% threshold, so a group of ties is one diagonal step (k-NN, naive Bayes and
+% tree scores have many ties; stepping through them one by one inflates the AUC).
+[ps, idx] = mySortIdx(-p(:)');
+yy = reshape(y(idx) == 1, 1, []);            % row vector of labels, best score first
+P = mySum(yy);  Nn = numel(yy) - P;
+cut = [ps(1:end - 1) ~= ps(2:end), true];   % last position of each tied group
+tp = myCumsum(double(yy));  fp = myCumsum(double(~yy));
+tpr = [0, tp(cut) / P];
+fpr = [0, fp(cut) / Nn];
+auc = mySum((fpr(2:end) - fpr(1:end - 1)) .* (tpr(2:end) + tpr(1:end - 1)) / 2);
+end
+
+function [lo, hi] = aucCI(A, n1, n0)
+% Hanley & McNeil (1982) standard error of the AUC, 95 % normal interval.
+q1 = A / (2 - A);  q2 = 2 * A^2 / (1 + A);
+se = mySqrt((A * (1 - A) + (n1 - 1) * (q1 - A^2) + (n0 - 1) * (q2 - A^2)) / (n1 * n0));
+lo = A - 1.96 * se;  hi = A + 1.96 * se;
+if hi > 1, hi = 1; end
+end
+
+function [lo, hi] = wilsonCI(k, n)
+% Wilson score 95 % interval for a proportion k/n (z = 1.96).
+z = 1.96;  ph = k / n;
+c = (ph + z^2 / (2 * n)) / (1 + z^2 / n);
+h = z * mySqrt(ph * (1 - ph) / n + z^2 / (4 * n^2)) / (1 + z^2 / n);
+lo = c - h;  hi = c + h;
+end
+
+function lp = log10BinomTail(k, n)
+% Exact one-sided binomial test of H0: success rate 0.5,  p = P(X >= k), X ~ Bin(n, 0.5).
+% log C(n, i) from cumulative sums of logs, then log-sum-exp to avoid underflow.
+lf = [0, myCumsum(myLog(1:n))];                       % lf(i + 1) = log(i!)
+lt = zeros(1, n - k + 1);
+for i = k:n
+    lt(i - k + 1) = lf(n + 1) - lf(i + 1) - lf(n - i + 1) - n * myLog(2);
+end
+m = maxOf(lt);
+lp = (m + myLog(mySum(myExp(lt - m)))) / myLog(10);
+end
+
+function plotROC(fpr, tpr, auc, lo, hi, spec, rec, out)
+% Fig 12: out-of-fold ROC curve of the white-box model, chance line and the
+% operating point used for the confusion matrix (threshold 0.5).
+fig = figure('visible', 'off', 'position', [50 50 620 560]); hold on;
+fill([fpr, 1], [tpr, 0], [0.43 0.76 0.89], 'facealpha', 0.25, 'edgecolor', 'none');
+plot(fpr, tpr, '-', 'color', [0.12 0.44 0.55], 'linewidth', 2.5);
+plot([0 1], [0 1], 'k--');
+plot(1 - spec, rec, 'o', 'markersize', 10, 'markerfacecolor', [0.99 0.64 0.07], 'markeredgecolor', 'k');
+text(1 - spec + 0.04, rec - 0.05, 'threshold 0.5', 'fontsize', 10);
+axis square;  xlim([0 1]);  ylim([0 1]);  grid on;
+xlabel('False-positive rate (1 - specificity)');  ylabel('True-positive rate (recall)');
+title(sprintf('ROC, grouped 5-fold CV: AUC = %.3f (95%% CI %.3f-%.3f)', auc, lo, hi));
+saveFig(fig, out, 'fig12_roc');
+end
+
+%% =====================================================================
+%%            XAI preview: white-box model and explanations
+%% =====================================================================
+function mdl = trainLogReg(F, y, lambda)
+% Logistic regression by batch gradient descent on standardised features.
+%   loss = mean( -y log p - (1-y) log(1-p) ) + lambda/2 |w|^2
+%   grad_w = Z'(p - y)/n + lambda w,   grad_b = mean(p - y)
+n = size(F, 1);  nF = size(F, 2);
+mu = zeros(1, nF);  sd = zeros(1, nF);
+for j = 1:nF
+    mu(j) = meanOf(F(:, j));  sd(j) = myMax(mySqrt(mySum((F(:, j) - mu(j)).^2) / (n - 1)), 1e-12);
+end
+Z = (F - mu) ./ sd;
+w = zeros(nF, 1);  b = 0;  lr = 0.5;
+for it = 1:3000
+    p = 1 ./ (1 + myExp(-(Z * w + b)));
+    w = w - lr * (Z' * (p - y) / n + lambda * w);
+    b = b - lr * meanOf(p - y);
+end
+mdl = struct('w', w, 'b', b, 'mu', mu, 'sd', sd);
+end
+
+function p = predictLogReg(mdl, F)
+p = 1 ./ (1 + myExp(-(((F - mdl.mu) ./ mdl.sd) * mdl.w + mdl.b)));
+end
+
+function plotXAI(X, FEAT, names, mdl, PIm, CF, acc, out, cr, cb)
+% Fig 10: (a) permutation importance (mean and fold range), (b) the model's own
+% standardised weights, (c, d) counterfactual explanations for two patches.
+fig = figure('visible', 'off', 'position', [50 50 1500 560]);
+K = size(PIm, 1);
+pm = mySum(PIm, 1) / K;  order = descendingOrder(pm);  top = order(1:10);
+axes('position', [0.09 0.11 0.17 0.76]); hold on;
+for r = 1:10
+    f = top(r);  yy = 11 - r;
+    fill([0 pm(f) pm(f) 0], yy + [-0.35 -0.35 0.35 0.35], [0.12 0.44 0.55], 'edgecolor', 'none');
+    plot([-maxOf(-PIm(:, f)') maxOf(PIm(:, f)')], [yy yy], 'k-', 'linewidth', 1.2);
+end
+set(gca, 'ytick', 1:10, 'yticklabel', names(top(10:-1:1)), 'fontsize', 8);  ylim([0.4 10.6]);
+xlabel('Accuracy lost when shuffled');
+title(sprintf('(a) Permutation importance\n(grouped CV, accuracy %.2f)', acc), 'fontsize', 9);
+order = descendingOrder(myAbs(mdl.w'));  top = order(1:10);
+axes('position', [0.36 0.11 0.17 0.76]); hold on;
+for r = 1:10
+    f = top(r);  yy = 11 - r;
+    if mdl.w(f) > 0, c = cr; else, c = cb; end
+    fill([0 mdl.w(f) mdl.w(f) 0], yy + [-0.35 -0.35 0.35 0.35], c, 'edgecolor', 'k');
+end
+plot([0 0], [0.4 10.6], 'k-');
+set(gca, 'ytick', 1:10, 'yticklabel', names(top(10:-1:1)), 'fontsize', 8);  ylim([0.4 10.6]);
+xlabel('Weight per SD (+ road, - building)');
+title(sprintf('(b) White-box weights\n(logistic regression)'), 'fontsize', 9);
+lab = {'Road', 'Building'};
+for k = 1:2
+    j = CF(k, 1);  f = CF(k, 2);
+    axes('position', [0.56 + 0.22 * k - 0.22, 0.11, 0.2, 0.6]);  image(X(:, :, :, j));  axis image off;
+    if k == 1, other = 'building'; else, other = 'road'; end
+    title(sprintf('(%s) %s patch, P(road) = %.2f\nwould be called %s if\n%s went %.3g -> %.3g', ...
+          char('b' + k), lab{k}, CF(k, 4), other, names{f}, FEAT(j, f), FEAT(j, f) + CF(k, 3)), ...
+          'interpreter', 'none', 'fontsize', 9);
+end
+saveFig(fig, out, 'fig10_xai_explanations');
+end
+
+%% =====================================================================
+%%            TASK 6: model comparison (hand-written classifiers)
+%% =====================================================================
+function best = tuneInner(kind, Z, y, fold, grid)
+% Nested CV: each training fold is held out once, every grid value is scored on
+% it, and the value with the highest mean inner accuracy wins (ties -> first value).
+fs = uniqueInts(fold);
+accs = zeros(numel(fs), numel(grid));
+for a = 1:numel(fs)
+    tr = fold ~= fs(a);  te = ~tr;
+    if strcmp(kind, 'knn')
+        S = knnScores(Z(tr, :), y(tr), Z(te, :), grid);
+    else                                          % one deep tree, cut at each depth
+        T = growTree(Z(tr, :), y(tr), myMax(grid), 5);
+        S = zeros(mySum(te), numel(grid));
+        for g = 1:numel(grid)
+            S(:, g) = predictTree(T, Z(te, :), grid(g));
+        end
+    end
+    accs(a, :) = mySum((S >= 0.5) == (y(te) == 1), 1) / mySum(te);
+end
+[~, i] = maxOf(mySum(accs, 1));             % first maximum wins a tie
+best = grid(i);
+end
+
+function S = knnScores(Ztr, ytr, Zte, ks)
+% k-NN: score = share of road patches among the k nearest training patches,
+%   d(x, x_i)^2 = |x|^2 + |x_i|^2 - 2 x'x_i  (Euclidean, standardised features).
+% The neighbour order does not depend on k, so all k in ks are scored at once.
+D = mySum(Zte .^ 2, 2) + mySum(Ztr .^ 2, 2)' - 2 * Zte * Ztr';
+% Partial selection sort: take the nearest remaining patch max(ks) times,
+% for every test row at once, and mark it as used.
+K = myMax(ks);  nT = size(D, 1);  Yn = zeros(nT, K);
+for k = 1:K
+    [~, j] = myMin(D, [], 2);
+    Yn(:, k) = ytr(j);
+    D((j - 1) * nT + (1:nT)') = inf;
+end
+C = myCumsum(Yn, 2);
+S = C(:, ks) ./ ks;
+end
+
+function s = nbScore(Ztr, ytr, Zte)
+% Gaussian naive Bayes:
+%   log P(road|x) - log P(bld|x) = log(pi_1/pi_0) + sum_j [log N(x_j; mu_1j, v_1j) - log N(x_j; mu_0j, v_0j)]
+% returned as the posterior P(road|x).
+pr = meanOf(ytr);
+L = myLog(pr) - myLog(1 - pr);
+for c = [1 0]
+    Zc = Ztr(ytr == c, :);
+    nc = size(Zc, 1);  mu = mySum(Zc, 1) / nc;
+    v = mySum((Zc - mu) .^ 2, 1) / (nc - 1) + 1e-6;   % sample variance; floor keeps v > 0
+    ll = -0.5 * mySum(myLog(2 * PI() * v) + (Zte - mu) .^ 2 ./ v, 2);
+    if c == 1, L = L + ll; else, L = L - ll; end
+end
+s = 1 ./ (1 + myExp(-L));
+end
+
+function s = ldaScore(Ztr, ytr, Zte)
+% Fisher LDA with equal class covariance Sw:
+%   score(x) = w'x - (mu_1 + mu_0)'w / 2 + log(pi_1/pi_0),  w = Sw^-1 (mu_1 - mu_0),
+% road if score > 0. The colour means correlate at r ~ 1, so Sw is nearly singular;
+% it is shrunk towards its diagonal: Sw = (1 - g) Sw + g diag(Sw), g = 0.1.
+G = 0.1;
+m1 = mySum(Ztr(ytr == 1, :), 1) / mySum(ytr == 1);  m0 = mySum(Ztr(ytr == 0, :), 1) / mySum(ytr == 0);
+Rr = [Ztr(ytr == 1, :) - m1; Ztr(ytr == 0, :) - m0];
+Sw = (Rr' * Rr) / (size(Ztr, 1) - 2);
+Sw = (1 - G) * Sw + G * keepDiagonal(Sw);
+w = mySolve(Sw, (m1 - m0)');
+pr = meanOf(ytr);
+s = Zte * w - 0.5 * (m1 + m0) * w + myLog(pr / (1 - pr));
+end
+
+function s = svmScore(Ztr, ytr, Zte)
+% Linear SVM in the primal:  min  lambda/2 |w|^2 + mean( max(0, 1 - t_i (w'z_i + b)) ),
+% t_i = +1 road / -1 building. Full-batch sub-gradient descent with step 0.5/sqrt(it);
+% the average of the second half of the iterates is kept (it is more stable than the last).
+LAM = 0.01;  t = 2 * ytr - 1;  n = size(Ztr, 1);
+w = zeros(size(Ztr, 2), 1);  b = 0;  wa = w;  ba = 0;  na = 0;
+for it = 1:2000
+    act = t .* (Ztr * w + b) < 1;                 % points inside the margin
+    gw = LAM * w - Ztr(act, :)' * t(act) / n;
+    gb = -mySum(t(act)) / n;
+    eta = 0.5 / mySqrt(it);
+    w = w - eta * gw;  b = b - eta * gb;
+    if it > 1000, wa = wa + w;  ba = ba + b;  na = na + 1; end
+end
+s = Zte * (wa / na) + ba / na;                    % road if s > 0
+end
+
+function T = growTree(Z, y, maxDepth, minLeaf)
+% CART: every node takes the split (feature j, threshold t) that gives the lowest
+% size-weighted Gini impurity  n_L G_L + n_R G_R,  G = 1 - p^2 - (1 - p)^2.
+% Nodes are grown breadth-first; each stores its share of road patches.
+% Each feature is sorted once (hand-written merge sort); a node keeps the
+% sorted order by filtering it to its own rows, so no node sorts again.
+n = numel(y);  O = zeros(n, size(Z, 2));
+for j = 1:size(Z, 2)
+    [~, O(:, j)] = mySortIdx(Z(:, j));
+end
+T = struct('feat', 0, 'thr', 0, 'left', 0, 'right', 0, 'frac', meanOf(y), 'depth', 0);
+rows = {(1:n)'};
+todo = 1;
+while ~isempty(todo)
+    nd = todo(1);  todo(1) = [];
+    r = rows{nd};  yr = y(r);
+    if T.depth(nd) >= maxDepth || numel(r) < 2 * minLeaf || myAll(yr == yr(1)), continue; end
+    inNode = false(n, 1);  inNode(r) = true;
+    [j, t] = bestSplit(Z, y, O, inNode, minLeaf);
+    if j == 0, continue; end
+    goL = Z(r, j) <= t;
+    T.feat(nd) = j;  T.thr(nd) = t;
+    for side = 1:2
+        if side == 1, rr = r(goL); else, rr = r(~goL); end
+        m = numel(T.feat) + 1;
+        T.feat(m) = 0;  T.thr(m) = 0;  T.left(m) = 0;  T.right(m) = 0;
+        T.frac(m) = meanOf(y(rr));  T.depth(m) = T.depth(nd) + 1;
+        rows{m} = rr;  todo(end + 1) = m; %#ok<AGROW>
+        if side == 1, T.left(nd) = m; else, T.right(nd) = m; end
+    end
+end
+end
+
+function [jBest, tBest] = bestSplit(Z, y, O, inNode, minLeaf)
+% Try every feature; in sorted order the left-child counts for each cut are cumulative sums.
+n = mySum(inNode);  nPos = mySum(y(inNode));  gBest = inf;  jBest = 0;  tBest = 0;
+for j = 1:size(Z, 2)
+    o = O(inNode(O(:, j)), j);                   % this node's rows, already sorted
+    v = Z(o, j);  cl = myCumsum(y(o));
+    i = (minLeaf:n - minLeaf)';
+    i = i(v(i) < v(i + 1));                       % cut only between different values
+    if isempty(i), continue; end
+    pl = cl(i) ./ i;  pr = (nPos - cl(i)) ./ (n - i);
+    g = i .* (1 - pl .^ 2 - (1 - pl) .^ 2) + (n - i) .* (1 - pr .^ 2 - (1 - pr) .^ 2);
+    [gm, a] = myMin(g);
+    if gm < gBest
+        gBest = gm;  jBest = j;  tBest = (v(i(a)) + v(i(a) + 1)) / 2;
+    end
+end
+end
+
+function s = predictTree(T, Z, d)
+% Follow the splits down to a leaf, or stop at depth d (so one deep tree can be
+% evaluated at every smaller depth); the score is that node's share of road patches.
+s = zeros(size(Z, 1), 1);
+for i = 1:size(Z, 1)
+    nd = 1;
+    while T.feat(nd) > 0 && T.depth(nd) < d
+        if Z(i, T.feat(nd)) <= T.thr(nd), nd = T.left(nd); else, nd = T.right(nd); end
+    end
+    s(i) = T.frac(nd);
+end
+end
+
+function r = binaryMetrics(score, thr, y)
+% [accuracy, Wilson CI low, CI high, precision, recall, specificity, F1, AUC]
+yh = score >= thr;  yt = y == 1;
+TP = mySum(yh & yt);  FP = mySum(yh & ~yt);  TN = mySum(~yh & ~yt);  FN = mySum(~yh & yt);
+prec = TP / myMax(TP + FP, 1);  rec = TP / myMax(TP + FN, 1);  spec = TN / myMax(TN + FP, 1);
+[lo, hi] = wilsonCI(TP + TN, numel(y));
+[~, ~, auc] = rocCurve(score, y);
+r = [(TP + TN) / numel(y), lo, hi, prec, rec, spec, 2 * prec * rec / myMax(prec + rec, EPS()), auc];
+end
+
+function lp = mcnemarExact(b, c)
+% Exact McNemar test: under H0 the b + c patches that only one model gets right
+% split 50/50, so p = 2 P(X <= min(b, c)), X ~ Bin(b + c, 0.5). Returns log10 p.
+n = b + c;
+if n == 0, lp = 0; return; end
+lf = [0, myCumsum(myLog(1:n))];                     % lf(m + 1) = log(m!)
+lt = zeros(1, myMin(b, c) + 1);
+for i = 0:myMin(b, c)
+    lt(i + 1) = lf(n + 1) - lf(i + 1) - lf(n - i + 1) - n * myLog(2);
+end
+m = myMax(lt);
+lp = myMin(0, myLog10(2) + (m + myLog(mySum(myExp(lt - m)))) / myLog(10));
+end
+
+function s = forestScore(Ztr, ytr, Zte, nTree, mtry, seed)
+% Random forest (Breiman, 2001): nTree CART trees, each grown to pure leaves on a
+% bootstrap sample of the training patches, and each split chosen among only mtry
+% randomly picked features. The score is the mean over trees of the leaf's share of
+% road patches (with pure leaves this is the share of trees voting "road").
+% A bootstrap sample is kept as counts w (how often each row was drawn), so every
+% feature is sorted once per fold instead of once per tree.
+n = numel(ytr);  O = zeros(n, size(Ztr, 2));
+for j = 1:size(Ztr, 2)
+    [~, O(:, j)] = mySortIdx(Ztr(:, j));
+end
+r = seed;  s = zeros(size(Zte, 1), 1);
+for b = 1:nTree
+    [u, r] = parkMiller(n, r);
+    w = accumCounts(myFloor(u * n) + 1, n);        % n draws with replacement
+    [T, r] = growRandomTree(Ztr, ytr, O, w, mtry, r);
+    s = s + predictTree(T, Zte, inf);
+end
+s = s / nTree;
+end
+
+function [u, r] = parkMiller(k, r)
+% k uniform numbers in [0, 1) from the Park-Miller "minimal standard" generator,
+%   r_{i+1} = 16807 r_i mod (2^31 - 1)  (every product stays exact in double).
+u = zeros(k, 1);
+for i = 1:k
+    r = myMod(16807 * r, 2147483647);
+    u(i) = (r - 1) / 2147483646;
+end
+end
+
+function w = accumCounts(idx, n)
+% w(i) = how many times i appears in idx
+w = zeros(n, 1);
+for i = 1:numel(idx), w(idx(i)) = w(idx(i)) + 1; end
+end
+
+function [T, r] = growRandomTree(Z, y, O, w, mtry, r)
+% CART grown until every leaf is pure, on rows weighted by their bootstrap counts w.
+% Each node draws mtry of the features without replacement (partial Fisher-Yates).
+n = numel(y);  p = size(Z, 2);
+T = struct('feat', 0, 'thr', 0, 'left', 0, 'right', 0, ...
+           'frac', mySum(w .* y) / mySum(w), 'depth', 0);
+rows = {myFind(w > 0)};  todo = 1;
+while ~isempty(todo)
+    nd = todo(1);  todo(1) = [];
+    rr = rows{nd};
+    if myAll(y(rr) == y(rr(1))), continue; end       % pure node: leaf
+    inNode = false(n, 1);  inNode(rr) = true;
+    [u, r] = parkMiller(mtry, r);
+    f = 1:p;
+    for i = 1:mtry                               % pick mtry features
+        k = i + myFloor(u(i) * (p - i + 1));
+        t = f(i);  f(i) = f(k);  f(k) = t;
+    end
+    [j, thr] = bestSplitWeighted(Z, y, O, w, inNode, f(1:mtry));
+    if j == 0, continue; end                     % no usable cut: leaf
+    goL = Z(rr, j) <= thr;
+    T.feat(nd) = j;  T.thr(nd) = thr;
+    for side = 1:2
+        if side == 1, ch = rr(goL); else, ch = rr(~goL); end
+        m = numel(T.feat) + 1;
+        T.feat(m) = 0;  T.thr(m) = 0;  T.left(m) = 0;  T.right(m) = 0;
+        T.frac(m) = mySum(w(ch) .* y(ch)) / mySum(w(ch));  T.depth(m) = T.depth(nd) + 1;
+        rows{m} = ch;  todo(end + 1) = m; %#ok<AGROW>
+        if side == 1, T.left(nd) = m; else, T.right(nd) = m; end
+    end
+end
+end
+
+function [jBest, tBest] = bestSplitWeighted(Z, y, O, w, inNode, feats)
+% Lowest weighted Gini  W_L G_L + W_R G_R  over the given features; W = summed counts.
+W = mySum(w(inNode));  P = mySum(w(inNode) .* y(inNode));
+gBest = inf;  jBest = 0;  tBest = 0;
+for j = feats
+    o = O(inNode(O(:, j)), j);                   % node rows, already sorted by feature j
+    v = Z(o, j);  wl = myCumsum(w(o));  cl = myCumsum(w(o) .* y(o));
+    i = myFind(v(1:end - 1) < v(2:end));           % cut only between different values
+    if isempty(i), continue; end
+    nl = wl(i);  nr = W - nl;  pl = cl(i) ./ nl;  pr = (P - cl(i)) ./ nr;
+    g = nl .* (1 - pl .^ 2 - (1 - pl) .^ 2) + nr .* (1 - pr .^ 2 - (1 - pr) .^ 2);
+    [gm, a] = myMin(g);
+    if gm < gBest
+        gBest = gm;  jBest = j;  tBest = (v(i(a)) + v(i(a) + 1)) / 2;
+    end
+end
+end
+
+function s = rbfSvmScore(Ztr, ytr, Zte)
+% RBF-kernel SVM, f(x) = sum_i beta_i k(x_i, x) + b,  k(x, x') = exp(-|x - x'|^2 / (2 sig^2)).
+% Minimises  lambda/2 |f|^2 + mean(max(0, 1 - t_i f(x_i)))  by sub-gradient descent in
+% function space (kernel Pegasos, full batch): beta <- (1 - eta lambda) beta + eta/n t_act.
+% sig = median distance between training patches (median heuristic); lambda = 1/n (C = 1).
+% As in svmScore, the second half of the iterates is averaged.
+n = size(Ztr, 1);  t = 2 * ytr - 1;  LAM = 1 / n;
+sq = mySum(Ztr .^ 2, 2);
+D2 = myMax(sq + sq' - 2 * (Ztr * Ztr'), 0);
+sub = 1:4:n;                                     % median over an evenly spaced subset
+Ds = mySqrt(D2(sub, sub));  Ds = Ds(upperMask(numel(sub)));
+sig = quantileOf(mySort(Ds), 0.5);
+K = myExp(-D2 / (2 * sig ^ 2));
+beta = zeros(n, 1);  b = 0;  ba = beta;  bb = 0;  na = 0;
+for it = 1:3000
+    act = t .* (K * beta + b) < 1;
+    eta = 1 / (LAM * it);                        % Pegasos step
+    beta = (1 - eta * LAM) * beta + eta / n * (t .* act);
+    b = b + 0.5 / mySqrt(it) * mySum(t(act)) / n;
+    if it > 1500, ba = ba + beta;  bb = bb + b;  na = na + 1; end
+end
+sq2 = mySum(Zte .^ 2, 2);
+Kte = myExp(-myMax(sq2 + sq' - 2 * (Zte * Ztr'), 0) / (2 * sig ^ 2));
+s = Kte * (ba / na) + bb / na;                   % road if s > 0
+end
+
+function plotModels(names, R, SC, y, out)
+% Fig 13: (a) accuracy with its 95 % Wilson CI and the AUC for each model,
+% (b) the out-of-fold ROC curves of all eight models on one set of axes.
+fig = figure('visible', 'off', 'position', [50 50 1450 540]);
+nM = numel(names);
+cols = [0.12 0.44 0.55; 0.85 0.37 0.01; 0.46 0.44 0.70; 0.11 0.62 0.47; 0.90 0.67 0.00; 0.65 0.46 0.11; ...
+        0.91 0.16 0.54; 0.40 0.40 0.40];
+axes('position', [0.17 0.12 0.33 0.76]);  hold on;
+for m = 1:nM
+    yy = nM + 1 - m;
+    fill([0.5 R(m, 1) R(m, 1) 0.5], yy + [-0.3 -0.3 0.3 0.3], cols(m, :), 'edgecolor', 'none');
+    plot([R(m, 2) R(m, 3)], [yy yy], 'k-', 'linewidth', 1.5);
+    plot(R(m, 8), yy, 'kd', 'markerfacecolor', 'w', 'markersize', 7);
+    text(0.51, yy, sprintf('%.3f', R(m, 1)), 'color', 'w', 'fontsize', 8, 'fontweight', 'bold');
+end
+set(gca, 'ytick', 1:nM, 'yticklabel', names(nM:-1:1), 'fontsize', 9);
+xlim([0.5 1]);  ylim([0.4 nM + 0.6]);  box on;
+xlabel('Accuracy (bar, line = 95% CI) and AUC (diamond)');
+title('(a) Eight classifiers on the same grouped 5-fold CV', 'fontsize', 10);
+axes('position', [0.6 0.12 0.36 0.76]);  hold on;
+lab = cell(1, nM);
+for m = 1:nM
+    [fp, tp, a] = rocCurve(SC(:, m), y);
+    plot(fp, tp, '-', 'color', cols(m, :), 'linewidth', 1.6);
+    lab{m} = sprintf('%s (AUC %.3f)', names{m}, a);
+end
+plot([0 1], [0 1], 'k:');
+legend(lab, 'location', 'southeast', 'fontsize', 8);
+axis([0 1 0 1]);  axis square;  box on;
+xlabel('False positive rate');  ylabel('True positive rate');
+title('(b) Out-of-fold ROC curves', 'fontsize', 10);
+saveFig(fig, out, 'fig13_model_comparison');
+end
+
+%% =====================================================================
+%%   Basic maths, hand-written (no MATLAB maths functions are called)
+%% =====================================================================
+% Only the language itself is used here: + - * / .^ (integer powers), comparisons,
+% indexing, loops, and the array tools size, numel, zeros, ones, reshape, permute.
+% The reductions work along one dimension at a time and are vectorised over the
+% others, so they stay fast on whole images and feature matrices.
+
+function v = PI()
+v = 3.141592653589793;
+end
+
+function v = EPS()
+v = 2.220446049250313e-16;           % spacing of doubles near 1
+end
+
+function d = firstDim(x)
+% First dimension longer than 1, as MATLAB's own reductions choose it.
+sz = size(x);  d = 1;
+while d < numel(sz) && sz(d) == 1, d = d + 1; end
+end
+
+function [A, sz, order] = toColumns(x, dim)
+% Puts dimension dim first and folds the others into columns.
+sz = size(x);
+if dim > numel(sz), sz(end + 1:dim) = 1; end
+order = [dim, 1:dim - 1, dim + 1:numel(sz)];
+cols = 1;
+for k = order(2:end), cols = cols * sz(k); end
+A = reshape(permute(double(x), order), sz(dim), cols);
+end
+
+function y = fromColumns(A, sz, order)
+% Undoes toColumns for a result that now has one row.
+out = sz(order);  out(1) = 1;
+back = zeros(1, numel(order));
+back(order) = 1:numel(order);
+y = permute(reshape(A, out), back);
+end
+
+function s = mySum(x, dim)
+% Sum along dim, as a row of ones times the matrix: [1 1 ... 1] * A adds up
+% every column of A in one matrix product.
+if nargin < 2
+    if numel(x) == 0, s = 0; return; end
+    if size(x, 1) == 1, dim = 2; else, dim = 1; end
+    if numel(size(x)) > 2, dim = firstDim(x); end
+end
+if numel(size(x)) == 2 && dim == 1
+    s = ones(1, size(x, 1)) * double(x);  return
+end
+if numel(size(x)) == 2 && dim == 2
+    s = double(x) * ones(size(x, 2), 1);  return
+end
+[A, sz, order] = toColumns(x, dim);
+s = fromColumns(ones(1, size(A, 1)) * A, sz, order);
+end
+
+function c = myCumsum(x, dim)
+% Running sum along dim: after the step with shift d every entry holds the sum
+% of the 2d entries up to it (log2(n) vectorised steps).
+if nargin < 2, dim = firstDim(x); end
+if numel(size(x)) == 2 && (dim == 1 || size(x, 1) == 1)
+    flip = dim == 2;                     % rows are summed as columns
+    if flip, A = double(x)'; else, A = double(x); end
+    n = size(A, 1);  d = 1;
+    while d < n
+        A(d + 1:n, :) = A(d + 1:n, :) + A(1:n - d, :);
+        d = 2 * d;
+    end
+    if flip, c = A'; else, c = A; end
+    return
+end
+[A, sz, order] = toColumns(x, dim);
+n = size(A, 1);  d = 1;
+while d < n
+    A(d + 1:n, :) = A(d + 1:n, :) + A(1:n - d, :);
+    d = 2 * d;
+end
+back = zeros(1, numel(order));
+back(order) = 1:numel(order);
+c = permute(reshape(A, sz(order)), back);
+end
+
+function [m, idx] = myMax(a, b, dim)
+% myMax(x): largest value (and its first position) along the first long dimension.
+% myMax(a, b): the larger of a and b, element by element.  myMax(x, [], dim).
+if nargin == 2, m = pickLarger(a, b, true); return; end
+if nargin < 3, dim = firstDim(a); end
+[m, idx] = extremeAlong(a, dim, true);
+end
+
+function [m, idx] = myMin(a, b, dim)
+% Same as myMax, for the smallest value.
+if nargin == 2, m = pickLarger(a, b, false); return; end
+if nargin < 3, dim = firstDim(a); end
+[m, idx] = extremeAlong(a, dim, false);
+end
+
+function m = pickLarger(a, b, wantMax)
+% Element-wise max or min of a and b (scalars expand); a NaN loses to a number.
+% Adding zeros of the other's size expands a scalar without touching Inf.
+m = double(a) + zeros(size(b));
+other = double(b) + zeros(size(a));
+if wantMax, take = other > m; else, take = other < m; end
+take = take | (m ~= m);
+m(take) = other(take);
+end
+
+function [m, idx] = extremeAlong(x, dim, wantMax)
+% Knock-out rounds: rows 1-2, 3-4, ... are compared and the winner moves on.
+% Ties keep the earlier row, so idx is the first position, as in MATLAB.
+[A, sz, order] = toColumns(x, dim);
+n = size(A, 1);
+I = (1:n)' * ones(1, size(A, 2));
+A(A ~= A) = -inf * (2 * wantMax - 1);      % NaN never wins
+while size(A, 1) > 1
+    if numel(1:2:size(A, 1)) * 2 > size(A, 1)
+        A(end + 1, :) = -inf * (2 * wantMax - 1);  I(end + 1, :) = 0;
+    end
+    a = A(1:2:end, :);  b = A(2:2:end, :);
+    ia = I(1:2:end, :);  ib = I(2:2:end, :);
+    if wantMax, take = b > a; else, take = b < a; end
+    a(take) = b(take);  ia(take) = ib(take);
+    A = a;  I = ia;
+end
+m = fromColumns(A, sz, order);
+idx = fromColumns(I, sz, order);
+end
+
+function tf = myAll(x)
+tf = mySum(~x(:)) == 0;
+end
+
+function y = myAbs(x)
+y = x;  neg = y < 0;  y(neg) = -y(neg);
+end
+
+function r = myFloor(x)
+% Adding and then removing 2^52 rounds a double to the nearest whole number
+% (the fraction bits fall off the end); one step down fixes the round-ups.
+C = 4503599627370496;                % 2^52: from here on every double is whole
+x = double(x);  r = x;
+small = myAbs(x) < C;                % also false for Inf and NaN
+pos = small & x >= 0;  neg = small & x < 0;
+r(pos) = (x(pos) + C) - C;
+r(neg) = (x(neg) - C) + C;
+up = r > x;
+r(up) = r(up) - 1;
+end
+
+function m = myMod(a, b)
+% a - floor(a/b) * b, the sign of b, as MATLAB's mod
+m = a - myFloor(a ./ b) .* b;
+zero = (b + zeros(size(a))) == 0;
+m(zero) = a(zero);
+end
+
+function idx = myFind(c, k)
+% Positions of the non-zero entries (a row for a row input, else a column);
+% myFind(c, k) keeps the first k.
+lin = 1:numel(c);
+lin = lin(c(:)' ~= 0);
+if nargin > 1 && numel(lin) > k, lin = lin(1:k); end
+if size(c, 1) ~= 1, lin = lin'; end
+idx = lin;
+end
+
+function [r, cc] = myFind2(B)
+% Row and column of every non-zero entry, column by column.
+lin = myFind(B(:));
+r = myMod(lin - 1, size(B, 1)) + 1;
+cc = (lin - r) / size(B, 1) + 1;
+end
+
+function y = mySqrt(x)
+% Square root by Newton's method, y <- (y + x/y)/2, after scaling x by powers
+% of 4 into [1/4, 4] so that six steps reach full double precision.
+x = double(x);  y = zeros(size(x));
+pos = x > 0 & x < inf;
+m = x(pos);  s = ones(size(m));
+for f = [2^128, 2^32, 2^8, 4]
+    while ~isempty(m(m > f))
+        b = m > f;  m(b) = m(b) / f;  s(b) = s(b) * mySqrtPow2(f);
+    end
+    while ~isempty(m(m < 1 / f))
+        b = m < 1 / f;  m(b) = m(b) * f;  s(b) = s(b) / mySqrtPow2(f);
+    end
+end
+r = (1 + m) / 2;
+for it = 1:6, r = (r + m ./ r) / 2; end
+y(pos) = r .* s;
+y(x == inf) = inf;
+y(x < 0 | x ~= x) = NaN;
+end
+
+function r = mySqrtPow2(f)
+% Square root of an even power of two: 2^128 -> 2^64, ..., 4 -> 2.
+r = 1;
+while r * r < f, r = r * 2; end
+end
+
+function y = myExp(x)
+% e^x = 2^k e^r with k the nearest whole number to x / ln 2 and |r| <= ln(2)/2;
+% e^r from its Taylor series 1 + r + r^2/2! + ... (20 terms). ln 2 is split into
+% a short head (exact when multiplied by k) and a tail, so r keeps every digit.
+LN2 = 0.6931471805599453;  LN2_HEAD = 0.6931471803691238;  LN2_TAIL = 1.9082149292705877e-10;
+x = double(x);
+k = myFloor(x / LN2 + 0.5);
+r = (x - k * LN2_HEAD) - k * LN2_TAIL;
+term = ones(size(x));  y = term;
+for n = 1:20
+    term = term .* r / n;
+    y = y + term;
+end
+y = y .* 2 .^ k;
+y(x == inf) = inf;  y(x == -inf) = 0;  y(x ~= x) = NaN;
+end
+
+function y = myLog(x)
+% ln x = e ln 2 + ln m, where x = m 2^e and m is near 1. For ln m the series
+% ln m = 2 (z + z^3/3 + z^5/5 + ...), z = (m - 1)/(m + 1), |z| < 0.18 (20 terms).
+LN2 = 0.6931471805599453;  SQRT2 = 1.4142135623730951;
+x = double(x);  y = zeros(size(x));
+pos = x > 0 & x < inf;
+m = x(pos);  e = zeros(size(m));
+for k = [64, 16, 4, 1]
+    f = 2 ^ k;
+    while ~isempty(m(m >= f))
+        b = m >= f;  m(b) = m(b) / f;  e(b) = e(b) + k;
+    end
+    while ~isempty(m(m < 1 / f))
+        b = m < 1 / f;  m(b) = m(b) * f;  e(b) = e(b) - k;
+    end
+end
+b = m < 1;    m(b) = m(b) * 2;  e(b) = e(b) - 1;   % now 1 <= m < 2
+b = m > SQRT2; m(b) = m(b) / 2;  e(b) = e(b) + 1;  % now 0.71 < m <= 1.41
+z = (m - 1) ./ (m + 1);  z2 = z .* z;
+t = z;  s = z;
+for n = 3:2:41
+    t = t .* z2;
+    s = s + t / n;
+end
+y(pos) = e * LN2 + 2 * s;
+y(x == 0) = -inf;  y(x == inf) = inf;
+y(x < 0 | x ~= x) = NaN;
+end
+
+function y = myLog10(x)
+y = myLog(x) / 2.302585092994046;    % ln 10
+end
+
+function a = myAtan2(y, x)
+% Angle of the point (x, y) in (-pi, pi]. atan(t) for 0 <= t <= 1 comes from its
+% series after halving the angle twice, t <- t / (1 + sqrt(1 + t^2)); the octant
+% is then restored from the signs and the sizes of x and y.
+y = double(y) + zeros(size(x));  x = double(x) + zeros(size(y));
+ax = myAbs(x);  ay = myAbs(y);
+big = myMax(ax, ay);  small = myMin(ax, ay);
+t = zeros(size(x));
+nz = big > 0;
+t(nz) = small(nz) ./ big(nz);
+for h = 1:2, t = t ./ (1 + mySqrt(1 + t .* t)); end
+t2 = t .* t;  term = t;  s = t;
+for n = 3:2:41
+    term = -term .* t2;
+    s = s + term / n;
+end
+a = 4 * s;
+a(ay > ax) = PI() / 2 - a(ay > ax);
+a(x < 0) = PI() - a(x < 0);
+a(y < 0) = -a(y < 0);
+end
+
+function [s, c] = mySinCos(th)
+% Sine and cosine from their Taylor series, after moving th into [-pi, pi].
+th = double(th);
+r = th - 2 * PI() * myFloor(th / (2 * PI()) + 0.5);
+r2 = r .* r;
+s = r;  c = ones(size(r));
+ts = r;  tc = ones(size(r));
+for n = 1:15
+    ts = -ts .* r2 / ((2 * n) * (2 * n + 1));
+    tc = -tc .* r2 / ((2 * n - 1) * (2 * n));
+    s = s + ts;  c = c + tc;
+end
+end
+
+function v = myNorm(x)
+v = mySqrt(mySum(x(:) .^ 2));
+end
+
+function x = mySolve(A, b)
+% Solves A x = b by Gaussian elimination with partial pivoting.
+n = size(A, 1);  M = [double(A), double(b)];
+for k = 1:n
+    [~, p] = myMax(myAbs(M(k:n, k)));
+    p = p + k - 1;
+    M([k p], :) = M([p k], :);
+    for i = k + 1:n
+        M(i, :) = M(i, :) - M(i, k) / M(k, k) * M(k, :);
+    end
+end
+x = zeros(n, size(b, 2));
+for k = n:-1:1
+    x(k, :) = (M(k, n + 1:end) - M(k, k + 1:n) * x(k + 1:n, :)) / M(k, k);
+end
+end
+
+function v = myLinspace(a, b, n)
+v = a + (0:n - 1) * (b - a) / (n - 1);
+v(end) = b;
+end
+
+function [X, Y] = myMeshgrid(u, v)
+% X repeats the row u for every entry of v; Y repeats the column v.
+X = ones(numel(v), 1) * u(:)';
+Y = v(:) * ones(1, numel(u));
+end
+
+function B = myRepmat(A, r, c)
+B = A(myMod(0:r * size(A, 1) - 1, size(A, 1)) + 1, ...
+      myMod(0:c * size(A, 2) - 1, size(A, 2)) + 1);
+end
+
+function I = myEye(n)
+I = zeros(n);  I(1:n + 1:end) = 1;
+end
+
+function D = keepDiagonal(A)
+% A with everything off the main diagonal set to zero
+n = size(A, 1);  D = zeros(n);  D(1:n + 1:end) = A(1:n + 1:end);
+end
+
+function U = upperMask(n)
+% true above the main diagonal of an n x n matrix
+U = (1:n)' < (1:n);
+end
