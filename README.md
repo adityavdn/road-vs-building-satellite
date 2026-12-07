@@ -41,7 +41,7 @@ Settings at the top of the script: `P = 64` (patch size), `PURITY = 0.60`, `N_PE
 
 ## Final stage (main): finishing the mid-term plan on the same Kaggle data (`final/code/ADS_final.m`)
 
-One self-contained file (downloads the dataset if missing, no MATLAB built-in maths). Same 800 patches and image-grouped folds as the mid-term, plus the steps the mid-term planned:
+Report: [`final/report/ADS_Final_Report_A00091352.pdf`](final/report/ADS_Final_Report_A00091352.pdf). One self-contained file (downloads the dataset if missing, no MATLAB built-in maths). Same 800 patches and image-grouped folds as the mid-term, plus the steps the mid-term planned:
 
 | Model (5-fold CV by image, nested tuning) | Accuracy [95% CI] | F1 | AUC |
 |---|---|---|---|
