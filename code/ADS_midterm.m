@@ -39,7 +39,7 @@ function ADS_midterm()
 %   and plotting.
 
 % Runs in MATLAB R2016b or later.
-% Author: Aditya Vardhan Sivalanka     Date: November 2026
+% Date: November 2026
 
 %% ---------------------------------------------------------------- settings
 codeDir     = fileparts(mfilename('fullpath'));

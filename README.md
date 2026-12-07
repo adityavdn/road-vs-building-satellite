@@ -38,7 +38,6 @@ Settings at the top of the script: `P = 64` (patch size), `PURITY = 0.60`, `N_PE
 | `results/` | figures 1–13, tables (descriptive, inferential, model comparison, XAI), the 800-patch dataset |
 
 
-Built by Aditya Vardhan Sivalanka, MSc Data Science, University of Roehampton.
 
 ## Final stage: road vs roof in 25 cm aerial imagery of London (`final/`)
 
