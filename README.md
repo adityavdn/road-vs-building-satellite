@@ -37,6 +37,34 @@ Settings at the top of the script: `P = 64` (patch size), `PURITY = 0.60`, `N_PE
 | `code/ADS_midterm.m` | the whole analysis in one script |
 | `results/` | figures 1–13, tables (descriptive, inferential, model comparison, XAI), the 800-patch dataset |
 
-Next stage (in progress): a final, fuller version of this project.
 
 Built by Aditya Vardhan Sivalanka, MSc Data Science, University of Roehampton.
+
+## Final stage: road vs roof in 25 cm aerial imagery of London (`final/`)
+
+The final version moves to real 25 cm Getmapping aerial tiles (EDINA Digimap): a 4 x 4 km training area around Roehampton and an unseen 2 x 2 km test area at Old Oak Common (rail yards, sheds, building sites). Labels come from OpenStreetMap (ODbL): building polygons for roofs, road centre lines buffered by road class. Imagery is under a university licence and is not included here.
+
+| Result | Accuracy | AUC |
+|---|---|---|
+| RBF-kernel SVM, tile-grouped 5-fold CV, Roehampton (4,453 patches) | 84.8% | 0.920 |
+| Same, tuned with 48 m context features, all 6,355 clear squares | 88.9% | 0.948 |
+| Plain RBF-SVM on unseen Old Oak (1,394 patches) | 83.3% | 0.897 |
+| Tuned RBF-SVM on Old Oak | 82.2% | 0.878 |
+
+Tuning helped in cross-validation but not on Old Oak. Simulated potholes and cracks cut a clean-trained model's road recall to 24%; training with damaged copies keeps it at 86%. Full-tile mapping with an "other" class does not work yet: car parks and yards are called road and road precision on Old Oak is about 0.25.
+
+![Models](final/figs/fig1_models.png)
+![Damage test](final/figs/fig3_damage.png)
+![Three-class attempts](final/figs/fig4_threeclass.png)
+
+| File | What it does |
+|---|---|
+| `prep_osm_to_osgb.py` | OSM lat/lon to British National Grid (OSTN15), data prep only |
+| `ads_run_masks.m`, `adsMakeMask.m`, `adsFillPolygon.m`, `adsStampSegment.m`, `adsReadLabels.m`, `adsRoadHalfWidth.m`, `adsSortSmall.m` | draw class masks (other, road, roof, construction) from the labels |
+| `adsCutPatches.m` | cut 64 x 64 patches with purity thresholds |
+| `ADS_final_train.m` | 8 hand-coded models, tile-grouped CV, Old Oak test |
+| `ADS_final_damage.m` | synthetic road damage test |
+| `ADS_final_map_main.m`, `ADS_final_map3_main.m` to `ADS_final_map6_main.m` | sliding-window maps and the three-class attempts |
+| `ADS_final_tune_main.m`, `ADS_final_more_main.m` | SVM tuning and the all-squares run |
+
+The `_main.m` files hold only the new code; append the helper functions from `code/ADS_midterm.m` (line 468 to the end) before running. Start `parpool('Threads')` first in MATLAB Online.
