@@ -1,0 +1,2 @@
+n_road_patches,flag_clean,flag_damaged,recall_clean,recall_damaged
+400,0.13,0.14,0.9675,0.7225,

@@ -63,6 +63,21 @@ Report: [`final/report/ADS_Final_Report_A00091352.pdf`](final/report/ADS_Final_R
 
 ![XAI](final/figs/f7_xai.png)
 
+### Code extras (`ADS_final('extra')`, `'selftest'`, `'demo'`)
+
+| Mode | What it does | Result |
+|---|---|---|
+| `ADS_final('selftest')` | 15 hand-coded routines vs MATLAB built-ins on random inputs | 15/15 pass, max error 1.1e-14 |
+| `ADS_final('extra')` | Third "other" class (two-stage RBF SVM) | 3-class acc 0.833; map road precision 0.19 -> 0.34, recall 0.69 -> 0.40 |
+| | Cluster bootstrap over 37 images + 5 fold seeds | RBF acc 0.940-0.988; gain over RF -0.010 to +0.055 |
+| | Exact SVM by SMO vs Pegasos | 0.968 vs 0.971, KKT gap < 1e-3 |
+| | Sampling SHAP explanation map | sums exact to 2.4e-14 |
+| | Mahalanobis damage flag | does not separate synthetic damage (13 % vs 14 % flagged) |
+| `ADS_final('demo')` | Click a patch: class, top-3 SHAP reasons, one-feature flip | interactive |
+
+Outputs: [`final/results_extra/`](final/results_extra/).
+
+
 ## Side quest: road vs roof in 25 cm aerial imagery of London (`final/`)
 
 The final version moves to real 25 cm Getmapping aerial tiles (EDINA Digimap): a 4 x 4 km training area around Roehampton and an unseen 2 x 2 km test area at Old Oak Common (rail yards, sheds, building sites). Labels come from OpenStreetMap (ODbL): building polygons for roofs, road centre lines buffered by road class. Imagery is under a university licence and is not included here.

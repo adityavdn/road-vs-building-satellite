@@ -1,0 +1,35 @@
+hand-coded     built-in   max error    result
+mySum          sum        1.49e-16     pass
+myCumsum       cumsum     1.02e-14     pass
+mySqrt         sqrt       2.22e-16     pass
+myExp          exp        6.38e-16     pass
+myLog          log        2.55e-16     pass
+myLog10        log10      3.33e-16     pass
+myAbs          abs        0.00e+00     pass
+myFloor        floor      0.00e+00     pass
+myMod          mod        0.00e+00     pass
+maxOf          max        0.00e+00     pass
+mySort         sort       0.00e+00     pass
+jacobiEig      eig        2.37e-15     pass
+quantileOf     sort+interp 0.00e+00     pass
+welchT p       ttest2     1.81e-15     pass
+rocCurve AUC   perfcurve  0.00e+00     pass
+SELFTEST: 15/15 passed
+CHECK main sample: same images 1, max |feature diff| 1.1e-13 (236 s)
+Third class: 400 other patches, 3-class accuracy 0.833 (95% CI 0.811-0.853)
+CHECK stage 2 equals the final tuned RBF on the 800 patches: max |diff| 0
+CHECK 2-class maps equal Table 6: max |diff| 0
+Maps (mean of 10 images)   IoU r+b   IoU all   precision   recall
+  2 classes               0.624     0.169     0.189       0.694
+  3 classes (two-stage)   0.357     0.206     0.340       0.403
+Image bootstrap (37 images, B = 2000): RBF accuracy 0.940-0.988; gain over RF -0.010-0.055 (share <= 0: 0.113)
+  fold seed 2028: tuned RBF 0.971, RF 0.951 (415 s)
+  fold seed 2039: tuned RBF 0.965, RF 0.944 (449 s)
+  fold seed 2050: tuned RBF 0.949, RF 0.965 (484 s)
+  fold seed 2061: tuned RBF 0.951, RF 0.958 (518 s)
+  fold seed 2072: tuned RBF 0.945, RF 0.941 (553 s)
+SMO: pooled accuracy 0.968 (Pegasos 0.971), 80-97 support vectors, max KKT gap 9.9e-04
+CHECK SHAP adds up: max |sum(phi) - (f(z) - f(bg))| 2.4e-14
+Damage flag: 400 held-out road patches; flagged clean 0.130, damaged 0.140; road recall clean 0.968, damaged 0.723
+Extras done in 590 s. Results in /MATLAB Drive/Project/results_final/extra
+DEMO at (300, 300): other ground (score 0.18); reasons: kapurT +0.18, lapAbsMean +0.14, glcmContrast +0.12; flip: hogCellDominance moved by +0.4 SD

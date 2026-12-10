@@ -1,0 +1,16 @@
+routine,reference,max_rel_error,tolerance,pass
+mySum,sum,1.491e-16,1e-08,1
+myCumsum,cumsum,1.017e-14,1e-08,1
+mySqrt,sqrt,2.218e-16,1e-08,1
+myExp,exp,6.376e-16,1e-08,1
+myLog,log,2.549e-16,1e-08,1
+myLog10,log10,3.331e-16,1e-08,1
+myAbs,abs,0.000e+00,1e-12,1
+myFloor,floor,0.000e+00,1e-12,1
+myMod,mod,0.000e+00,1e-12,1
+maxOf,max,0.000e+00,1e-12,1
+mySort,sort,0.000e+00,1e-12,1
+jacobiEig,eig,2.366e-15,1e-06,1
+quantileOf,sort+interp,0.000e+00,1e-08,1
+welchT p,ttest2,1.811e-15,1e-06,1
+rocCurve AUC,perfcurve,0.000e+00,1e-08,1
