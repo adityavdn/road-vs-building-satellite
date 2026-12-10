@@ -59,6 +59,10 @@ Report: [`final/report/ADS_Final_Report_A00091352.pdf`](final/report/ADS_Final_R
 ![Models](final/figs/f4_models.png)
 ![Maps](final/figs/f6_maps.png)
 
+**XAI (explainable AI, as in the mid-term).** Permutation importance for the white-box logistic regression and the black-box tuned RBF SVM, the regression's weights and odds ratios, partial dependence of the RBF SVM, and one-feature counterfactuals for every error. Both models lean on texture spread and edge direction (rank agreement rho = 0.52); the blue-channel spread matters most (up to 2 accuracy points). Rerun only this stage with `ADS_final('xai')`.
+
+![XAI](final/figs/f7_xai.png)
+
 ## Side quest: road vs roof in 25 cm aerial imagery of London (`final/`)
 
 The final version moves to real 25 cm Getmapping aerial tiles (EDINA Digimap): a 4 x 4 km training area around Roehampton and an unseen 2 x 2 km test area at Old Oak Common (rail yards, sheds, building sites). Labels come from OpenStreetMap (ODbL): building polygons for roofs, road centre lines buffered by road class. Imagery is under a university licence and is not included here.
