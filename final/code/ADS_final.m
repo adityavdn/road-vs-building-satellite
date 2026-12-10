@@ -1,4 +1,4 @@
-function ADS_final()
+function ADS_final(mode)
 %ADS_FINAL  Final pipeline for CMP-L014-0 Applications of Data Science.
 %
 % Continues ADS_midterm.m on the same Kaggle data, sample and folds. The mid-term
@@ -7,7 +7,10 @@ function ADS_final()
 %   (2) slide the chosen model over whole images to draw road maps;
 %   risks: vary the patch size (32-96 px) and the purity (0.5-0.8).
 % This file does those three things, adds hyper-parameter tuning for the RBF SVM,
-% and repeats the statistics on the final sample.
+% repeats the statistics on the final sample, and explains the models with the
+% Week 1 XAI methods used in the mid-term (permutation importance, white-box weights,
+% counterfactuals), plus partial dependence for the black-box RBF SVM.
+% ADS_final('xai') reruns only the XAI stage from results_final/final.mat.
 %
 % INPUT : DATA_DIR with images/imageNNNN.jpg and masks/maskNNNN.png
 %         (Kaggle "Multi-Source Satellite Imagery for Segmentation", CC0).
@@ -46,6 +49,11 @@ MAP_MAX  = 1536;            % maps use the top-left MAP_MAX x MAP_MAX crop of bi
 COL6 = [60 16 152; 132 41 246; 110 193 228; 254 221 58; 226 169 41; 155 155 155];
 BUILDING = 1;  ROAD = 3;
 CLR_ROAD = COL6(ROAD, :) / 255;  CLR_BLD = COL6(BUILDING, :) / 255;
+if nargin > 0 && strcmp(mode, 'xai')        % XAI only, from the saved final sample
+    S = load(fullfile(RESULTS_DIR, 'final.mat'));
+    xaiStage(S.FEAT, S.y, S.foldOf, S.chR, S.names, SEED, RESULTS_DIR, CLR_ROAD, CLR_BLD);
+    return
+end
 
 zipFile = fullfile(baseDir, 'all.zip');
 if ~exist(DATA_DIR, 'dir') && ~exist(zipFile, 'file')
@@ -284,6 +292,7 @@ for j = 1:numel(mapShow)
     title(sprintf('predicted road, IoU %.2f (road+bld) / %.2f (all)', ms{4}));
 end
 saveFig(fig, RESULTS_DIR, 'f6_maps');
+xaiStage(FEAT, y, foldOf, chR, names, SEED, RESULTS_DIR, CLR_ROAD, CLR_BLD);
 save(fullfile(RESULTS_DIR, 'final.mat'), 'FEAT', 'y', 'src', 'foldOf', 'PP', 'ST', 'FS', 'R', 'MC', 'SC', 'chL', 'chR', 'selCount', 'KC', 'MP', 'names', 'MODELS');
 fprintf('All done in %.0f s. Results in %s\n', toc, RESULTS_DIR);
 end
@@ -387,6 +396,12 @@ end
 
 function s = rbfP(Ztr, ytr, Zte, g)
 % rbfSvmScore from the mid-term with lambda = g(1)/n and width = g(2) x median distance.
+s = rbfPredict(rbfFit(Ztr, ytr, g), Zte);
+end
+
+function M = rbfFit(Ztr, ytr, g)
+% Kernel Pegasos on K(x, x') = exp(-|x - x'|^2 / (2 sigma^2)); the averaged second
+% half of the iterates is kept, so the model can be reused (XAI stage).
 n = size(Ztr, 1);  t = 2 * ytr - 1;  LAM = g(1) / n;
 sq = mySum(Ztr .^ 2, 2);
 D2 = myMax(sq + sq' - 2 * (Ztr * Ztr'), 0);
@@ -402,12 +417,159 @@ for it = 1:3000
     b = b + 0.5 / mySqrt(it) * mySum(t(act)) / n;
     if it > 1500, ba = ba + beta;  bb = bb + b;  na = na + 1; end
 end
+M = struct('Z', Ztr, 'sq', sq, 'a', ba / na, 'b', bb / na, 'sig', sig);
+end
+
+function s = rbfPredict(M, Zte)
+% Decision value s(x) = sum_i a_i K(x_i, x) + b; s > 0 means road.
 s = zeros(size(Zte, 1), 1);
 for c0 = 1:4000:size(Zte, 1)                       % chunks keep memory small on big maps
     c1 = myMin(c0 + 3999, size(Zte, 1));
     sq2 = mySum(Zte(c0:c1, :) .^ 2, 2);
-    s(c0:c1) = myExp(-myMax(sq2 + sq' - 2 * (Zte(c0:c1, :) * Ztr'), 0) / (2 * sig ^ 2)) * (ba / na) + bb / na;
+    s(c0:c1) = myExp(-myMax(sq2 + M.sq' - 2 * (Zte(c0:c1, :) * M.Z'), 0) / (2 * M.sig ^ 2)) * M.a + M.b;
 end
+end
+
+function xaiStage(FEAT, y, foldOf, chR, names, seed, out, cr, cb)
+% XAI on the final models, same image-grouped folds (Week 1 methods, as in the mid-term).
+%  (1) Permutation importance (model-agnostic): accuracy lost on the test fold when one
+%      feature is shuffled, mean of N_REP shuffles. Done for the white-box logistic
+%      regression AND the tuned RBF SVM, the most accurate but black-box model.
+%  (2) White-box weights: logistic regression on all patches; w_j per SD and the odds
+%      ratio exp(w_j) (how many times the road odds change per +1 SD of feature j).
+%  (3) Partial dependence of the RBF SVM: PD_j(v) = share of test patches called road
+%      when feature j is set to v (in SD) for every patch, the other features unchanged.
+%  (4) Counterfactuals for every out-of-fold error. Logistic regression: the smallest
+%      one-feature change to the boundary, dz_j = -s / w_j with s = b + w'z (closed form).
+%      RBF SVM: no closed form, so each feature is moved along a grid of 0.1 SD steps
+%      (up to 4 SD) until the decision flips.
+N_REP = 5;  LAMBDA = 0.05;  [N, nF] = size(FEAT);  K = maxOf(foldOf');
+PI = zeros(K, nF, 2);  sLR = zeros(N, 1);  sRB = zeros(N, 1);
+LRk = cell(1, K);  RBk = cell(1, K);  Zk = cell(1, K);
+for k = 1:K
+    tr = foldOf ~= k;  te = ~tr;  yt = y(te) == 1;
+    [Ztr, Zte] = standardiseTrainTest(FEAT(tr, :), FEAT(te, :));
+    LRk{k} = trainLogReg(Ztr, y(tr), LAMBDA);
+    RBk{k} = rbfFit(Ztr, y(tr), chR(k, :));  Zk{k} = Zte;
+    sLR(te) = logit(LRk{k}, Zte);  sRB(te) = rbfPredict(RBk{k}, Zte);
+    a0 = [meanOf(double((sLR(te) > 0) == yt)), meanOf(double((sRB(te) > 0) == yt))];
+    for f = 1:nF
+        for r = 1:N_REP
+            Zp = Zte;  Zp(:, f) = Zte(lcgShuffle(mySum(te), seed + 1000 * k + 10 * f + r), f);
+            PI(k, f, 1) = PI(k, f, 1) + (a0(1) - meanOf(double((logit(LRk{k}, Zp) > 0) == yt))) / N_REP;
+            PI(k, f, 2) = PI(k, f, 2) + (a0(2) - meanOf(double((rbfPredict(RBk{k}, Zp) > 0) == yt))) / N_REP;
+        end
+    end
+end
+PIm = [mySum(PI(:, :, 1), 1); mySum(PI(:, :, 2), 1)] / K;      % 2 x nF
+rho = spearman(PIm(1, :), PIm(2, :));
+
+% (2) global white-box model
+mdl = trainLogReg(FEAT, y, LAMBDA);
+
+% (3) partial dependence for the two most important RBF features
+oR = descendingOrder(PIm(2, :));  top2 = oR(1:2);
+G = (-25:25) / 10;  PD = zeros(2, numel(G));
+for q = 1:2
+    for k = 1:K
+        for v = 1:numel(G)
+            Zp = Zk{k};  Zp(:, top2(q)) = G(v);
+            PD(q, v) = PD(q, v) + mySum(double(rbfPredict(RBk{k}, Zp) > 0)) / N;
+        end
+    end
+end
+
+% (4) counterfactuals for the errors of both models
+CF = zeros(2, nF);  CFd = cell(2, nF);  nErr = [0 0];
+G4 = [-(1:40), 1:40] / 10;
+for k = 1:K
+    te = myFind(foldOf == k);  Zte = Zk{k};
+    w = LRk{k}.w' ./ LRk{k}.sd;                                % logit slope per raw z unit
+    for i = 1:numel(te)
+        if (sLR(te(i)) > 0) ~= (y(te(i)) == 1)                 % logistic regression error
+            dz = -sLR(te(i)) ./ w;  dz(myAbs(w) < 1e-3) = inf;
+            [d, f] = maxOf(-myAbs(dz));
+            CF(1, f) = CF(1, f) + 1;  CFd{1, f}(end + 1) = -d;  nErr(1) = nErr(1) + 1;
+        end
+        if (sRB(te(i)) > 0) ~= (y(te(i)) == 1)                 % RBF SVM error
+            best = [inf 0];
+            for f = 1:nF
+                Zp = myRepmat(Zte(i, :), numel(G4), 1);  Zp(:, f) = Zp(:, f) + G4';
+                flip = myFind((rbfPredict(RBk{k}, Zp) > 0) ~= (sRB(te(i)) > 0));
+                if ~isempty(flip)
+                    d = -maxOf(-myAbs(G4(flip)));
+                    if d < best(1), best = [d f]; end
+                end
+            end
+            nErr(2) = nErr(2) + 1;
+            if best(2) > 0
+                CF(2, best(2)) = CF(2, best(2)) + 1;  CFd{2, best(2)}(end + 1) = best(1);
+            end
+        end
+    end
+end
+
+fid = fopen(fullfile(out, 'xai_importance.csv'), 'w');
+fprintf(fid, 'feature,lr_weight_per_sd,odds_ratio,perm_lr_mean,perm_lr_min,perm_lr_max,perm_rbf_mean,perm_rbf_min,perm_rbf_max\n');
+for f = 1:nF
+    fprintf(fid, '%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n', names{f}, mdl.w(f), myExp(mdl.w(f)), ...
+            PIm(1, f), -maxOf(-PI(:, f, 1)'), maxOf(PI(:, f, 1)'), PIm(2, f), -maxOf(-PI(:, f, 2)'), maxOf(PI(:, f, 2)'));
+end
+fclose(fid);
+fid = fopen(fullfile(out, 'xai_counterfactuals.csv'), 'w');
+fprintf(fid, 'model,errors,feature,times_smallest,median_shift_sd\n');
+mn = {'logistic_regression', 'rbf_svm_tuned'};
+for m = 1:2
+    for f = reshape(descendingOrder(CF(m, :)), 1, [])
+        if CF(m, f) == 0, break; end
+        fprintf(fid, '%s,%d,%s,%d,%.3f\n', mn{m}, nErr(m), names{f}, CF(m, f), quantileOf(mySort(CFd{m, f}), 0.5));
+    end
+end
+fclose(fid);
+writeTable(fullfile(out, 'xai_pdp.csv'), ['z,' names{top2(1)} ',' names{top2(2)}], [G', PD']);
+oL = descendingOrder(PIm(1, :));
+fprintf('XAI: top permutation features LR %s, %s, %s | RBF %s, %s, %s | Spearman rho %.2f\n', ...
+        names{oL(1:3)}, names{oR(1:3)}, rho);
+fprintf('XAI: errors LR %d, RBF %d (%d without a one-feature flip within 4 SD)\n', nErr, nErr(2) - mySum(CF(2, :)));
+
+% Figure 7: (a) permutation importance of both models, (b) white-box weights,
+% (c) partial dependence of the RBF SVM, (d) counterfactual features of the errors.
+fig = figure('Visible', 'off', 'Position', [0 0 1300 900]);
+u = oR(1:10);
+subplot(2, 2, 1);  barh([PIm(1, u(10:-1:1)); PIm(2, u(10:-1:1))]');
+set(gca, 'YTick', 1:10, 'YTickLabel', names(u(10:-1:1)), 'TickLabelInterpreter', 'none');
+legend({'logistic regression', 'RBF SVM tuned'}, 'Location', 'southeast');
+xlabel('accuracy lost when shuffled');  title(sprintf('(a) Permutation importance, Spearman \\rho = %.2f', rho));
+ow = descendingOrder(myAbs(mdl.w'));  u = ow(1:10);  subplot(2, 2, 2);  hold on
+for r = 1:10
+    f = u(11 - r);  if mdl.w(f) > 0, c = cr; else, c = cb; end
+    barh(r, mdl.w(f), 'FaceColor', c);
+end
+set(gca, 'YTick', 1:10, 'YTickLabel', names(u(10:-1:1)), 'TickLabelInterpreter', 'none');
+xlabel('weight per SD (+ road, - building)');  title('(b) White-box weights, logistic regression');
+subplot(2, 2, 3);  plot(G, PD(1, :), '-', G, PD(2, :), '--', 'LineWidth', 1.8);  grid on
+legend(names(top2), 'Interpreter', 'none', 'Location', 'best');
+xlabel('feature value set for every patch (z)');  ylabel('share of patches called road');
+title('(c) Partial dependence, RBF SVM tuned');
+oc = descendingOrder(mySum(CF, 1));  u = oc(1:8);
+subplot(2, 2, 4);  barh(CF(:, u(8:-1:1))');
+set(gca, 'YTick', 1:8, 'YTickLabel', names(u(8:-1:1)), 'TickLabelInterpreter', 'none');
+legend({sprintf('logistic regression (%d errors)', nErr(1)), sprintf('RBF SVM tuned (%d errors)', nErr(2))}, 'Location', 'southeast');
+xlabel('errors fixed by the smallest change of this feature');  title('(d) Counterfactuals for the errors');
+saveFig(fig, out, 'f7_xai');
+end
+
+function s = logit(mdl, Z)
+% Log-odds of road for the logistic regression; s > 0 means road.
+s = ((Z - mdl.mu) ./ mdl.sd) * mdl.w + mdl.b;
+end
+
+function r = spearman(a, b)
+% Spearman rank correlation: Pearson correlation of the ranks (no ties expected).
+n = numel(a);  ra = zeros(1, n);  rb = zeros(1, n);
+ra(descendingOrder(a)) = 1:n;  rb(descendingOrder(b)) = 1:n;
+ra = ra - meanOf(ra);  rb = rb - meanOf(rb);
+r = mySum(ra .* rb) / mySqrt(mySum(ra .^ 2) * mySum(rb .^ 2));
 end
 
 function best = tuneGrid(fun, Z, y, fold, G)
