@@ -1,4 +1,4 @@
-function ADS_final(mode)
+function ADS_final(mode, varargin)
 %ADS_FINAL  Final pipeline for CMP-L014-0 Applications of Data Science.
 %
 % Continues ADS_midterm.m on the same Kaggle data, sample and folds. The mid-term
@@ -10,7 +10,14 @@ function ADS_final(mode)
 % repeats the statistics on the final sample, and explains the models with the
 % Week 1 XAI methods used in the mid-term (permutation importance, white-box weights,
 % counterfactuals), plus partial dependence for the black-box RBF SVM.
-% ADS_final('xai') reruns only the XAI stage from results_final/final.mat.
+% Modes (all reuse the hand-coded helpers in this one file):
+%   ADS_final            full pipeline (results_final/)
+%   ADS_final('xai')     only the XAI stage, from results_final/final.mat
+%   ADS_final('extra')   third class, image bootstrap and seeds, exact SVM (SMO),
+%                        SHAP explanation map, damage flag (results_final/extra/)
+%   ADS_final('selftest') every hand-coded routine against MATLAB's built-in
+%   ADS_final('demo')    click a 64 px patch, see its class, reasons and what flips it
+%   ADS_final('demo', [row col])  the same for one point, printed (no figure)
 %
 % INPUT : DATA_DIR with images/imageNNNN.jpg and masks/maskNNNN.png
 %         (Kaggle "Multi-Source Satellite Imagery for Segmentation", CC0).
@@ -54,6 +61,7 @@ if nargin > 0 && strcmp(mode, 'xai')        % XAI only, from the saved final sam
     xaiStage(S.FEAT, S.y, S.foldOf, S.chR, S.names, SEED, RESULTS_DIR, CLR_ROAD, CLR_BLD);
     return
 end
+if nargin > 0 && strcmp(mode, 'selftest'), selftest(RESULTS_DIR); return; end
 
 zipFile = fullfile(baseDir, 'all.zip');
 if ~exist(DATA_DIR, 'dir') && ~exist(zipFile, 'file')
@@ -63,6 +71,18 @@ end
 if ~exist(DATA_DIR, 'dir'), unzip(zipFile, baseDir); end
 if ~exist(RESULTS_DIR, 'dir'), mkdir(RESULTS_DIR); end
 tic;
+if nargin > 0 && strcmp(mode, 'extra')
+    C = struct('dataDir', DATA_DIR, 'out', RESULTS_DIR, 'COL6', COL6, 'P', P0, 'pur', PUR0, ...
+               'n', N_PER, 'seed', SEED, 'K', K_FOLD, 'GR', gridOf(RBF_LAM, RBF_SIG), ...
+               'mapMax', MAP_MAX, 'ROAD', ROAD, 'BUILDING', BUILDING);
+    extraStage(C);
+    return
+end
+if nargin > 0 && strcmp(mode, 'demo')
+    at = [];  if ~isempty(varargin), at = varargin{1}; end
+    demoStage(DATA_DIR, RESULTS_DIR, at);
+    return
+end
 
 %% ------------------------------------------- Task 2: label every mask once
 nImg = 203;
@@ -403,12 +423,7 @@ function M = rbfFit(Ztr, ytr, g)
 % Kernel Pegasos on K(x, x') = exp(-|x - x'|^2 / (2 sigma^2)); the averaged second
 % half of the iterates is kept, so the model can be reused (XAI stage).
 n = size(Ztr, 1);  t = 2 * ytr - 1;  LAM = g(1) / n;
-sq = mySum(Ztr .^ 2, 2);
-D2 = myMax(sq + sq' - 2 * (Ztr * Ztr'), 0);
-sub = 1:4:n;
-Ds = mySqrt(D2(sub, sub));  Ds = Ds(upperMask(numel(sub)));
-sig = g(2) * quantileOf(mySort(Ds), 0.5);
-K = myExp(-D2 / (2 * sig ^ 2));
+[K, sig, sq] = rbfKernel(Ztr, g(2));
 beta = zeros(n, 1);  b = 0;  ba = beta;  bb = 0;  na = 0;
 for it = 1:3000
     act = t .* (K * beta + b) < 1;
@@ -418,6 +433,17 @@ for it = 1:3000
     if it > 1500, ba = ba + beta;  bb = bb + b;  na = na + 1; end
 end
 M = struct('Z', Ztr, 'sq', sq, 'a', ba / na, 'b', bb / na, 'sig', sig);
+end
+
+function [K, sig, sq] = rbfKernel(Z, mult)
+% Gram matrix K_ij = exp(-|z_i - z_j|^2 / (2 sigma^2)), sigma = mult x the median
+% distance between training patches (every 4th patch, to keep it cheap).
+n = size(Z, 1);  sq = mySum(Z .^ 2, 2);
+D2 = myMax(sq + sq' - 2 * (Z * Z'), 0);
+sub = 1:4:n;
+Ds = mySqrt(D2(sub, sub));  Ds = Ds(upperMask(numel(sub)));
+sig = mult * quantileOf(mySort(Ds), 0.5);
+K = myExp(-D2 / (2 * sig ^ 2));
 end
 
 function s = rbfPredict(M, Zte)
@@ -621,6 +647,476 @@ function writeTable(file, header, A)
 fid = fopen(file, 'w');  fprintf(fid, '%s\n', header);
 for r = 1:size(A, 1), fprintf(fid, '%s\n', sprintf('%.6g,', A(r, :))); end
 fclose(fid);
+end
+
+%% =====================================================================
+%%   Extras: ADS_final('extra'), ('selftest') and ('demo')
+%% =====================================================================
+function extraStage(C)
+% Runs the extras on the saved final sample. Order: (1) re-label masks and rebuild
+% the main sample (checked against final.mat), (2) third "other" class and 3-class
+% maps, (3) image bootstrap and repeated seeds, (4) exact SVM by SMO, (5) SHAP
+% explanation map, (6) damage flag, (7) full-data models for the demo.
+out = fullfile(C.out, 'extra');  if ~exist(out, 'dir'), mkdir(out); end
+S = load(fullfile(C.out, 'final.mat'));
+t0 = tic;
+nImg = 203;  Ls = cell(1, nImg);  valid = true(1, nImg);
+for i = 1:nImg
+    [L, ex] = labelMask(imread(fullfile(C.dataDir, 'masks', sprintf('mask%04d.png', i))), C.COL6);
+    Ls{i} = uint8(L);  valid(i) = ex >= 0.5;
+end
+cand = candidates(Ls, valid, C.P, 0.5, C.ROAD, C.BUILDING);
+cand = cand(cand(:, 5) >= C.pur, :);
+[sel, y, src] = sampleBalanced(cand, C.n, C.seed, C.ROAD, C.BUILDING, nImg);
+[FEAT, X] = patchFeatures(C.dataDir, cand, sel, C.P);
+fprintf('CHECK main sample: same images %d, max |feature diff| %.2g (%.0f s)\n', ...
+        isequal(src, S.src), myMax(myMax(myAbs(FEAT - S.FEAT))), toc(t0));
+TH = [0.5 0 0 0 0 0.5];
+
+% ---------------- (2) third class: "other" = land, vegetation, water
+imgs = uniqueInts(S.src);
+candO = otherCandidates(Ls, imgs, C.P, C.pur);
+nO = myMin(C.n, size(candO, 1));
+if nO < C.n, fprintf('  only %d "other" patches available (wanted %d)\n', nO, C.n); end
+po = lcgShuffle(size(candO, 1), C.seed + 7);  selO = po(1:nO);
+FO = patchFeatures(C.dataDir, candO, selO, C.P);
+srcO = candO(selO, 1);  foldO = zeros(nO, 1);
+for j = 1:nO, foldO(j) = S.foldOf(myFind(S.src == srcO(j), 1)); end
+F3 = [S.FEAT; FO];  y3 = [S.y; 2 * ones(nO, 1)];  fold3 = [S.foldOf; foldO];
+isO = double(y3 == 2);  s1 = zeros(numel(y3), 1);  s2 = s1;  ch1 = zeros(C.K, 2);
+for k = 1:C.K
+    tr = fold3 ~= k;  te = ~tr;  trRB = tr & isO == 0;
+    [Ztr, Zte] = standardiseTrainTest(F3(tr, :), F3(te, :));
+    ch1(k, :) = tuneGrid(@rbfP, Ztr, isO(tr), fold3(tr), C.GR);
+    s1(te) = rbfP(Ztr, isO(tr), Zte, ch1(k, :));
+    [Z2tr, Z2te] = standardiseTrainTest(F3(trRB, :), F3(te, :));
+    s2(te) = rbfP(Z2tr, y3(trRB), Z2te, S.chR(k, :));
+end
+pred3 = 2 * (s1 > 0) + (s1 <= 0 & s2 > 0);
+CM3 = zeros(3);
+for a = 0:2, for b = 0:2, CM3(a + 1, b + 1) = mySum(double(y3 == a & pred3 == b)); end, end
+n3 = numel(y3);  ok3 = mySum(double(pred3 == y3));  [lo3, hi3] = wilsonCI(ok3, n3);
+fprintf('Third class: %d other patches, 3-class accuracy %.3f (95%% CI %.3f-%.3f)\n', nO, ok3 / n3, lo3, hi3);
+fprintf('CHECK stage 2 equals the final tuned RBF on the 800 patches: max |diff| %.2g\n', ...
+        myMax(myAbs(s2(1:numel(S.y)) - S.SC(:, 5))));
+writeTable(fullfile(out, 'third_class_confusion.csv'), 'pred_building,pred_road,pred_other', CM3);
+writeTable(fullfile(out, 'third_class.csv'), 'n_other,accuracy,ci_low,ci_high,stage1_lambda_mult,stage1_sigma_mult', ...
+           [nO * ones(C.K, 1), ok3 / n3 * ones(C.K, 1), lo3 * ones(C.K, 1), hi3 * ones(C.K, 1), ch1]);
+
+% 3-class maps on the same held-out images as Table 6
+MP2 = zeros(0, 6);  MP3 = zeros(0, 6);  first = [];
+for r = 1:size(S.MP, 1)
+    i = S.MP(r, 1);  k = S.foldOf(myFind(S.src == i, 1));
+    tr = S.foldOf ~= k;  tr3 = fold3 ~= k;
+    [Z2, ~, mu2, sd2] = standardiseKeep(S.FEAT(tr, :));
+    M2 = rbfFit(Z2, S.y(tr), S.chR(k, :));
+    [Z1, ~, mu1, sd1] = standardiseKeep(F3(tr3, :));
+    M1 = rbfFit(Z1, isO(tr3), ch1(k, :));
+    [I, Lr, rr, cc, Fw] = mapWindows(C, i, Ls{i});
+    w2 = rbfPredict(M2, (Fw - mu2) ./ sd2) > 0;
+    w3 = w2 & rbfPredict(M1, (Fw - mu1) ./ sd1) <= 0;
+    MP2(end + 1, :) = [i, mapMetrics(paintWindows(w2, rr, cc, size(Lr), C.P), Lr, C.ROAD, C.BUILDING)]; %#ok<AGROW>
+    MP3(end + 1, :) = [i, mapMetrics(paintWindows(w3, rr, cc, size(Lr), C.P), Lr, C.ROAD, C.BUILDING)]; %#ok<AGROW>
+    if isempty(first), first = struct('I', I, 'rr', rr, 'cc', cc, 'Z', (Fw - mu2) ./ sd2, 'w', w2, 'M', M2); end
+end
+fprintf('CHECK 2-class maps equal Table 6: max |diff| %.2g\n', myMax(myMax(myAbs(MP2(:, 2:5) - S.MP(:, 3:6)))));
+writeTable(fullfile(out, 'maps_3class.csv'), 'image,iou_road_rb,iou_road_all,precision_all,recall_all,frac_other', MP3);
+fprintf('Maps (mean of %d images)   IoU r+b   IoU all   precision   recall\n', size(MP3, 1));
+fprintf('  2 classes               %.3f     %.3f     %.3f       %.3f\n', meanOf2(MP2(:, 2:5)));
+fprintf('  3 classes (two-stage)   %.3f     %.3f     %.3f       %.3f\n', meanOf2(MP3(:, 2:5)));
+
+% ---------------- (3) image bootstrap and repeated seeds
+ok = (S.SC >= TH) == (S.y == 1);
+nI = numel(imgs);  cnt = zeros(nI, 3);
+for a = 1:nI
+    m = S.src == imgs(a);  cnt(a, :) = [mySum(double(m)), mySum(double(ok(m, 5))), mySum(double(ok(m, 6)))];
+end
+B = 2000;  st = zeros(B, 2);  sd = C.seed + 9;
+for b = 1:B
+    [ix, sd] = lcgDraw(nI, nI, sd);
+    T = mySum(cnt(ix, :), 1);
+    st(b, :) = [T(2) / T(1), (T(2) - T(3)) / T(1)];
+end
+qa = [quantileOf(mySort(st(:, 1)), 0.025), quantileOf(mySort(st(:, 1)), 0.975)];
+qd = [quantileOf(mySort(st(:, 2)), 0.025), quantileOf(mySort(st(:, 2)), 0.975)];
+pB = mySum(double(st(:, 2) <= 0)) / B;
+writeTable(fullfile(out, 'bootstrap.csv'), 'acc_rbf_low,acc_rbf_high,gain_vs_rf_low,gain_vs_rf_high,share_gain_le_0', [qa, qd, pB]);
+fprintf('Image bootstrap (%d images, B = %d): RBF accuracy %.3f-%.3f; gain over RF %.3f-%.3f (share <= 0: %.3f)\n', ...
+        nI, B, qa, qd, pB);
+seeds = C.seed + 2 + [0 11 22 33 44];  AS = zeros(numel(seeds), 3);
+for q = 1:numel(seeds)
+    fq = imageFolds(S.src, C.K, seeds(q));  a5 = zeros(numel(S.y), 1);  a6 = a5;
+    for k = 1:C.K
+        tr = fq ~= k;  te = ~tr;
+        [Ztr, Zte] = standardiseTrainTest(S.FEAT(tr, :), S.FEAT(te, :));
+        a5(te) = rbfP(Ztr, S.y(tr), Zte, tuneGrid(@rbfP, Ztr, S.y(tr), fq(tr), C.GR));
+        a6(te) = forestScore(Ztr, S.y(tr), Zte, 200, 6, C.seed + 10 + k);
+    end
+    AS(q, :) = [seeds(q), meanOf(double((a5 > 0) == (S.y == 1))), meanOf(double((a6 >= 0.5) == (S.y == 1)))];
+    fprintf('  fold seed %d: tuned RBF %.3f, RF %.3f (%.0f s)\n', AS(q, :), toc(t0));
+end
+writeTable(fullfile(out, 'seeds.csv'), 'fold_seed,acc_rbf_tuned,acc_rf', AS);
+
+% ---------------- (4) exact SVM by SMO against Pegasos, same folds and settings
+SM = zeros(C.K, 7);  sSMO = zeros(numel(S.y), 1);
+for k = 1:C.K
+    tr = S.foldOf ~= k;  te = ~tr;
+    [Ztr, Zte] = standardiseTrainTest(S.FEAT(tr, :), S.FEAT(te, :));
+    tic;  M = smoFit(Ztr, S.y(tr), 1 / S.chR(k, 1), S.chR(k, 2), 1e-3, 200000);  tS = toc;
+    sSMO(te) = rbfPredict(M, Zte);
+    SM(k, :) = [k, meanOf(double((sSMO(te) > 0) == (S.y(te) == 1))), ...
+                meanOf(double((S.SC(te, 5) > 0) == (S.y(te) == 1))), M.nSV, M.iters, M.gap, tS];
+end
+writeTable(fullfile(out, 'smo_vs_pegasos.csv'), 'fold,acc_smo,acc_pegasos,support_vectors,iterations,kkt_gap,seconds', SM);
+fprintf('SMO: pooled accuracy %.3f (Pegasos %.3f), %d-%d support vectors, max KKT gap %.1e\n', ...
+        meanOf(double((sSMO > 0) == (S.y == 1))), S.R(5, 1), -maxOf(-SM(:, 4)'), maxOf(SM(:, 4)'), maxOf(SM(:, 6)'));
+
+% ---------------- (5) SHAP explanation map for the first map image
+fam = featureFamilies(S.names);
+road = myFind(first.w);  nF = size(S.FEAT, 2);  PH = zeros(numel(road), nF);
+for j = 1:numel(road)
+    PH(j, :) = shapRBF(first.M, first.Z(road(j), :), zeros(1, nF), 50, C.seed + 100 * j);
+end
+if ~isempty(road)
+    f0 = rbfPredict(first.M, zeros(1, nF));  fz = rbfPredict(first.M, first.Z(road, :));
+    fprintf('CHECK SHAP adds up: max |sum(phi) - (f(z) - f(bg))| %.2g\n', myMax(myAbs(mySum(PH, 2) - (fz - f0))));
+end
+shapMap(first, PH, fam, C.P, out);
+
+% ---------------- (6) damage flag on held-out road patches
+DF = damageFlag(S, X, C);
+writeTable(fullfile(out, 'damage_flag.csv'), 'n_road_patches,flag_clean,flag_damaged,recall_clean,recall_damaged', DF);
+fprintf('Damage flag: %d held-out road patches; flagged clean %.3f, damaged %.3f; road recall clean %.3f, damaged %.3f\n', DF);
+
+% ---------------- (7) full-data models for the demo
+[Z1, ~, mu1, sd1] = standardiseKeep(F3);  M1 = rbfFit(Z1, isO, modeRow(ch1));
+[Z2, ~, mu2, sd2] = standardiseKeep(S.FEAT);  M2 = rbfFit(Z2, S.y, modeRow(S.chR));
+img = S.MP(1, 1);  names = S.names;
+save(fullfile(out, 'models.mat'), 'mu1', 'sd1', 'M1', 'mu2', 'sd2', 'M2', 'img', 'names');
+fprintf('Extras done in %.0f s. Results in %s\n', toc(t0), out);
+end
+
+function cand = otherCandidates(Ls, imgs, P, pur)
+% Pure land, vegetation or water windows (COL6 codes 2, 4, 5) from the given images.
+cand = zeros(0, 5);
+for i = reshape(imgs, 1, [])
+    F = patchFractions(double(Ls{i}), P, 6);
+    for r = 1:size(F, 1)
+        for q = 1:size(F, 2)
+            [best, cls] = maxOf(squeeze(F(r, q, :))');
+            if best >= pur && (cls == 2 || cls == 4 || cls == 5)
+                cand(end + 1, :) = [i, (r - 1) * P + 1, (q - 1) * P + 1, cls, best]; %#ok<AGROW>
+            end
+        end
+    end
+end
+end
+
+function [I, Lr, rr, cc, Fw] = mapWindows(C, i, Lr)
+% The same crop and 64 px window grid as the main map loop, with features per window.
+I = imread(fullfile(C.dataDir, 'images', sprintf('image%04d.jpg', i)));
+H = myMin(size(I, 1), C.mapMax);  W = myMin(size(I, 2), C.mapMax);
+H = H - myMod(H, C.P);  W = W - myMod(W, C.P);
+I = I(1:H, 1:W, :);  Lr = Lr(1:H, 1:W);
+[rr, cc] = myMeshgrid(1:C.P:H, 1:C.P:W);  rr = rr(:);  cc = cc(:);
+Fw = zeros(numel(rr), 34);  P = C.P;
+parfor w = 1:numel(rr)
+    Fw(w, :) = extractFeatures(I(rr(w):rr(w) + P - 1, cc(w):cc(w) + P - 1, :));
+end
+end
+
+function pred = paintWindows(w, rr, cc, sz, P)
+pred = false(sz);
+for j = myFind(w)'
+    pred(rr(j):rr(j) + P - 1, cc(j):cc(j) + P - 1) = true;
+end
+end
+
+function m = mapMetrics(pred, Lr, ROAD, BUILDING)
+% [IoU road within road+building pixels, IoU road all pixels, precision, recall]
+road = Lr == ROAD;  rb = road | Lr == BUILDING;
+tp = mySum(mySum(double(pred & road)));
+m = [mySum(mySum(double(pred & road & rb))) / myMax(mySum(mySum(double((pred | road) & rb))), 1), ...
+     tp / myMax(mySum(mySum(double(pred | road))), 1), ...
+     tp / myMax(mySum(mySum(double(pred))), 1), tp / myMax(mySum(mySum(double(road))), 1), ...
+     1 - mySum(mySum(double(rb))) / numel(Lr)];
+end
+
+function [idx, s] = lcgDraw(n, k, s)
+% k integers drawn uniformly from 1..n WITH replacement, same LCG as lcgShuffle.
+idx = zeros(k, 1);
+for j = 1:k
+    s = myMod(1103515245 * s + 12345, 2^31);
+    idx(j) = myFloor(s / 2^31 * n) + 1;
+end
+end
+
+function g = modeRow(G)
+% Most frequent row of G (ties -> first seen).
+best = 0;  g = G(1, :);
+for r = 1:size(G, 1)
+    c = mySum(double(myAbs(G(:, 1) - G(r, 1)) < 1e-12 & myAbs(G(:, 2) - G(r, 2)) < 1e-12));
+    if c > best, best = c;  g = G(r, :); end
+end
+end
+
+function M = smoFit(Z, y, C, mult, tol, maxIt)
+% Exact soft-margin SVM with the RBF kernel, solved in the dual by SMO
+% (Platt 1998) with the maximal-violating-pair rule (Keerthi et al. 2001):
+%   min_a  f(a) = 1/2 a'Qa - 1'a,   Q_ij = t_i t_j K_ij,
+%   s.t.   0 <= a_i <= C,  t'a = 0.
+% KKT: with v_i = -t_i grad_i, the point is optimal when
+%   max_{i in up} v_i <= min_{j in low} v_j   (up/low = indices that can still
+%   move a_i up / down along t). The gap m_up - m_low is the stopping rule.
+% Two-variable step on (i, j): a_i += t_i d, a_j -= t_j d keeps t'a = 0;
+%   d = (m_up - m_low) / (K_ii + K_jj - 2 K_ij), clipped to the box.
+% C = 1/lambda_mult matches the Pegasos objective (lambda = lambda_mult / n).
+[K, sig, sq] = rbfKernel(Z, mult);
+n = size(Z, 1);  t = 2 * y - 1;  a = zeros(n, 1);  G = -ones(n, 1);
+it = 0;  gap = inf;
+while it < maxIt
+    it = it + 1;
+    v = -t .* G;
+    up = (t > 0 & a < C) | (t < 0 & a > 0);  low = (t > 0 & a > 0) | (t < 0 & a < C);
+    vu = v;  vu(~up) = -inf;  [mUp, i] = maxOf(vu');
+    vl = v;  vl(~low) = inf;  [mLo, j] = maxOf(-vl');  mLo = -mLo;
+    gap = mUp - mLo;
+    if gap < tol, break; end
+    eta = myMax(K(i, i) + K(j, j) - 2 * K(i, j), 1e-12);
+    if t(i) > 0, ci = C - a(i); else, ci = a(i); end
+    if t(j) > 0, cj = a(j); else, cj = C - a(j); end
+    d = myMin(gap / eta, myMin(ci, cj));
+    a(i) = a(i) + t(i) * d;  a(j) = a(j) - t(j) * d;
+    G = G + d * t .* (K(:, i) - K(:, j));
+end
+if gap >= tol, fprintf('  SMO stopped at the cap (%d steps), KKT gap %.2g\n', it, gap); end
+M = struct('Z', Z, 'sq', sq, 'a', a .* t, 'b', (mUp + mLo) / 2, 'sig', sig, ...
+           'nSV', mySum(double(a > 1e-8)), 'iters', it, 'gap', gap);
+end
+
+function phi = shapRBF(M, z, bg, nPerm, seed)
+% Sampling Shapley values (Strumbelj and Kononenko 2014) for the RBF decision value.
+% For a random order of the features, switch them one by one from the background bg
+% to the patch z; each switch is credited to that feature. Averaged over nPerm orders.
+% For every order the credits add up exactly to f(z) - f(bg).
+nF = numel(z);  phi = zeros(1, nF);
+for p = 1:nPerm
+    o = lcgShuffle(nF, seed + p);
+    Zs = myRepmat(bg, nF + 1, 1);
+    for k = 1:nF, Zs(k + 1:end, o(k)) = z(o(k)); end
+    f = rbfPredict(M, Zs);
+    phi(o) = phi(o) + (f(2:end) - f(1:end - 1))';
+end
+phi = phi / nPerm;
+end
+
+function fam = featureFamilies(names)
+% Feature family of each feature, for colouring the explanation map.
+groups = {{'meanR', 'meanG', 'meanB', 'stdR', 'stdG', 'stdB', 'meanY', 'stdY', 'skewY', 'kurtY'}, ...
+          {'gradMean', 'edgeDensity', 'orientDominance', 'orientEntropy', 'lapAbsMean', 'lapZeroCross', ...
+           'hogEntropy', 'hogCellDominance', 'hogCellAgreement'}, ...
+          {'glcmContrast', 'glcmEnergy', 'glcmHomogeneity', 'glcmEntropy', 'glcmCorrelation', ...
+           'lowFreqRatio', 'spectralAnisotropy'}, ...
+          {'otsuT', 'phaseArea', 'elongation', 'compactness', 'kapurT', 'otsu3MidShare'}, ...
+          {'whiteTopHat', 'blackTopHat'}};
+fam = zeros(1, numel(names));
+for g = 1:numel(groups)
+    for f = 1:numel(names)
+        if any(strcmp(names{f}, groups{g})), fam(f) = g; end
+    end
+end
+if any(fam == 0), fprintf('  WARNING: features without a family: %s\n', strjoin(names(fam == 0), ', ')); end
+end
+
+function shapMap(first, PH, fam, P, out)
+% Road windows coloured by the feature family with the largest share of |SHAP|.
+FAM = {'colour and brightness', 'edges and direction', 'texture', 'shape and threshold', 'morphology'};
+CF = [0.85 0.37 0.01; 0.00 0.45 0.70; 0.00 0.62 0.45; 0.80 0.47 0.65; 0.94 0.89 0.26];
+O = double(first.I) / 255;  road = myFind(first.w);
+for j = 1:numel(road)
+    sh = zeros(1, 5);
+    for g = 1:5, sh(g) = mySum(myAbs(PH(j, fam == g))); end
+    [~, g] = maxOf(sh);
+    r = first.rr(road(j));  c = first.cc(road(j));
+    for b = 1:3
+        O(r:r + P - 1, c:c + P - 1, b) = 0.45 * O(r:r + P - 1, c:c + P - 1, b) + 0.55 * CF(g, b);
+    end
+end
+fig = figure('Visible', 'off', 'Position', [0 0 1300 620]);
+subplot(1, 2, 1);  image(first.I);  axis image off;  title('held-out image');
+subplot(1, 2, 2);  image(O);  axis image off;  hold on
+for g = 1:5, plot(nan, nan, 's', 'MarkerFaceColor', CF(g, :), 'MarkerEdgeColor', 'k', 'MarkerSize', 10); end
+legend(FAM, 'Location', 'southoutside', 'Orientation', 'horizontal');
+title('Why each window was called road (largest SHAP family)');
+saveFig(fig, out, 'x2_shap_map');
+end
+
+function DF = damageFlag(S, X, C)
+% Mahalanobis distance from the clean-road training patches of each outer fold:
+%   d^2 = (z - mu)' S^-1 (z - mu),  S shrunk: 0.9 S + 0.1 diag(S), inverted via Jacobi.
+% Threshold = 99th percentile of the training-road d^2. Held-out road patches are
+% tested clean and with synthetic damage (dark potholes and one crack).
+road = myFind(S.y == 1);  nR = numel(road);  Fd = zeros(nR, size(S.FEAT, 2));
+P = C.P;  seed = C.seed;
+parfor j = 1:nR
+    Fd(j, :) = extractFeatures(damagePatch(X(:, :, :, road(j)), P, seed + 31 * j));
+end
+flag = zeros(nR, 2);  rec = zeros(nR, 2);
+for k = 1:C.K
+    tr = S.foldOf ~= k;  te = myFind(S.foldOf(road) == k);
+    [Ztr, ~, mu, sd] = standardiseKeep(S.FEAT(tr, :));
+    Zr = Ztr(S.y(tr) == 1, :);  m = mySum(Zr, 1) / size(Zr, 1);  D = Zr - m;
+    Sg = (D' * D) / (size(Zr, 1) - 1);  dg = Sg(1:size(Sg, 1) + 1:end);
+    Sg = 0.9 * Sg;  Sg(1:size(Sg, 1) + 1:end) = dg;   % shrink off-diagonal by 10 %
+    [V, lam] = jacobiEig(Sg);  Si = V * (V' ./ lam(:));      % S^-1 = V diag(1/lam) V'
+    d2tr = mySum((D * Si) .* D, 2);  thr = quantileOf(mySort(d2tr), 0.99);
+    M = rbfFit(Ztr, S.y(tr), S.chR(k, :));
+    Zc = (S.FEAT(road(te), :) - mu) ./ sd;  Zd = (Fd(te, :) - mu) ./ sd;
+    flag(te, 1) = mySum(((Zc - m) * Si) .* (Zc - m), 2) > thr;
+    flag(te, 2) = mySum(((Zd - m) * Si) .* (Zd - m), 2) > thr;
+    rec(te, 1) = rbfPredict(M, Zc) > 0;  rec(te, 2) = rbfPredict(M, Zd) > 0;
+end
+DF = [nR, mySum(flag, 1) / nR, mySum(rec, 1) / nR];
+end
+
+function out = damagePatch(rgb, P, seed)
+% 3 to 6 dark elliptical potholes and one dark crack line, positions from the LCG.
+I = double(rgb);  [cc, rr] = myMeshgrid(1:P, 1:P);  s = seed;
+[u, s] = lcgDraw(4, 1, s);  nH = 2 + u;
+for h = 1:nH
+    [v, s] = lcgDraw(P - 16, 4, s);
+    r0 = 8 + v(1);  c0 = 8 + v(2);  a = 3 + myMod(v(3), 6);  b = 3 + myMod(v(4), 6);
+    in = ((rr - r0) / a) .^ 2 + ((cc - c0) / b) .^ 2 <= 1;
+    for ch = 1:3, L = I(:, :, ch);  L(in) = 0.35 * L(in);  I(:, :, ch) = L; end
+end
+[v, s] = lcgDraw(P, 2, s);  %#ok<ASGLU>
+for x = 1:P                                   % crack from (v1, 1) to (v2, P)
+    r = myRound(v(1) + (v(2) - v(1)) * (x - 1) / (P - 1));
+    for rw = myMax(1, r - 1):myMin(P, r)
+        I(rw, x, :) = 0.25 * I(rw, x, :);
+    end
+end
+out = uint8(I);
+end
+
+function selftest(out)
+% Every hand-coded routine against MATLAB's own function on random inputs (seed 2026).
+% Built-ins are used ONLY here, as the reference. Rows whose built-in needs a toolbox
+% that is not installed are skipped and say so.
+rng(2026);
+x = rand(1000, 1) * 10 + 0.01;  z = randn(1000, 1) * 5;  A = randn(8);  A = A + A';
+a = randn(60, 1) + 0.4;  b = randn(80, 1) * 1.5;  p = rand(200, 1);  yb = double(rand(200, 1) < 0.5);
+T = {};
+T(end + 1, :) = {'mySum', 'sum', mySum(z), sum(z), 1e-8};
+T(end + 1, :) = {'myCumsum', 'cumsum', myCumsum(z), cumsum(z), 1e-8};
+T(end + 1, :) = {'mySqrt', 'sqrt', mySqrt(x), sqrt(x), 1e-8};
+T(end + 1, :) = {'myExp', 'exp', myExp(z / 5), exp(z / 5), 1e-8};
+T(end + 1, :) = {'myLog', 'log', myLog(x), log(x), 1e-8};
+T(end + 1, :) = {'myLog10', 'log10', myLog10(x), log10(x), 1e-8};
+T(end + 1, :) = {'myAbs', 'abs', myAbs(z), abs(z), 1e-12};
+T(end + 1, :) = {'myFloor', 'floor', myFloor(z), floor(z), 1e-12};
+T(end + 1, :) = {'myMod', 'mod', myMod(myFloor(x * 100), 7), mod(floor(x * 100), 7), 1e-12};
+T(end + 1, :) = {'maxOf', 'max', maxOf(z'), max(z), 1e-12};
+T(end + 1, :) = {'mySort', 'sort', mySort(z), sort(z), 1e-12};
+T(end + 1, :) = {'jacobiEig', 'eig', sortVals(A), sort(eig(A)), 1e-6};
+T(end + 1, :) = {'quantileOf', 'sort+interp', quantileOf(mySort(z), 0.3), quantileRef(z, 0.3), 1e-8};
+if exist('ttest2', 'file')
+    [~, pr] = ttest2(a, b, 'Vartype', 'unequal');  [~, ~, lp] = welchT(a, b);
+    T(end + 1, :) = {'welchT p', 'ttest2', 10 ^ lp, pr, 1e-6};
+end
+if exist('perfcurve', 'file')
+    [~, ~, ~, aucR] = perfcurve(yb, p, 1);  [~, ~, au] = rocCurve(p, yb);
+    T(end + 1, :) = {'rocCurve AUC', 'perfcurve', au, aucR, 1e-8};
+end
+fid = fopen(fullfile(out, 'selftest.csv'), 'w');
+fprintf(fid, 'routine,reference,max_rel_error,tolerance,pass\n');
+fprintf('%-14s %-10s %-12s %s\n', 'hand-coded', 'built-in', 'max error', 'result');
+nP = 0;
+for r = 1:size(T, 1)
+    u = double(T{r, 3}(:));  w = double(T{r, 4}(:));
+    e = max(abs(u - w) ./ max(1, abs(w)));  ok = numel(u) == numel(w) && e <= T{r, 5};
+    nP = nP + ok;
+    fprintf('%-14s %-10s %-12.2e %s\n', T{r, 1}, T{r, 2}, e, passText(ok));
+    fprintf(fid, '%s,%s,%.3e,%.0e,%d\n', T{r, 1}, T{r, 2}, e, T{r, 5}, ok);
+end
+fclose(fid);
+fprintf('SELFTEST: %d/%d passed\n', nP, size(T, 1));
+end
+
+function q = quantileRef(z, p)
+% Reference with the same linear rule as quantileOf, built from built-in sort
+% (MATLAB's quantile uses a different interpolation rule).
+s = sort(z);  h = (numel(s) - 1) * p + 1;  lo = floor(h);
+q = s(lo) + (h - lo) * (s(lo + 1) - s(lo));
+end
+
+function v = sortVals(A)
+[~, lam] = jacobiEig(A);  v = mySort(lam(:));
+end
+
+function t = passText(ok)
+if ok, t = 'pass'; else, t = 'FAIL'; end
+end
+
+function demoStage(dataDir, out, at)
+% Click a spot on the image: the 64 px patch there is classified (other / road /
+% building) and explained: the top three SHAP reasons and the smallest one-feature
+% change that would flip the decision. Close the window to stop.
+D = load(fullfile(out, 'extra', 'models.mat'));
+I = imread(fullfile(dataDir, 'images', sprintf('image%04d.jpg', D.img)));
+P = 64;
+if ~isempty(at)                                   % printed check, no figure
+    E = explainPatch(D, I, at(1), at(2), P);
+    fprintf('DEMO at (%d, %d): %s (score %.2f); reasons: %s; flip: %s\n', at, E.cls, E.score, E.why, E.flip);
+    return
+end
+fig = figure('Name', 'ADS demo: click a spot, close to stop', 'Position', [50 50 1400 650]);
+while ishandle(fig)
+    figure(fig);  clf;  subplot(1, 2, 1);  image(I);  axis image off;  title('Click a spot');
+    try, [cx, cy] = ginput(1); catch, break; end
+    if isempty(cx) || ~ishandle(fig), break; end
+    E = explainPatch(D, I, myRound(cy), myRound(cx), P);
+    hold on;  rectangle('Position', [E.c0, E.r0, P, P], 'EdgeColor', 'y', 'LineWidth', 2);
+    subplot(2, 4, 3);  image(E.patch);  axis image off;  title(sprintf('%s (%.2f)', E.cls, E.score));
+    subplot(2, 4, 4);  barh(E.top(end:-1:1));  set(gca, 'YTickLabel', E.topNames(end:-1:1), 'TickLabelInterpreter', 'none');
+    title('Top 3 reasons (SHAP)');
+    subplot(2, 2, 4);  axis off;
+    text(0, 0.6, sprintf('Reasons: %s\nWould flip if: %s', E.why, E.flip), 'Interpreter', 'none', 'FontSize', 11);
+end
+end
+
+function E = explainPatch(D, I, r, c, P)
+% Patch clamped inside the image, then the two-stage call and its explanation.
+r0 = myMin(myMax(r - P / 2, 1), size(I, 1) - P + 1);  c0 = myMin(myMax(c - P / 2, 1), size(I, 2) - P + 1);
+E.r0 = r0;  E.c0 = c0;  E.patch = I(r0:r0 + P - 1, c0:c0 + P - 1, :);
+f = extractFeatures(E.patch);
+z1 = (f - D.mu1) ./ D.sd1;  z2 = (f - D.mu2) ./ D.sd2;
+s1 = rbfPredict(D.M1, z1);  s2 = rbfPredict(D.M2, z2);
+if s1 > 0, E.cls = 'other ground';  M = D.M1;  z = z1;  E.score = s1;
+elseif s2 > 0, E.cls = 'road';  M = D.M2;  z = z2;  E.score = s2;
+else, E.cls = 'building';  M = D.M2;  z = z2;  E.score = s2; end
+phi = shapRBF(M, z, zeros(1, numel(z)), 200, 2026);
+o = descendingOrder(myAbs(phi));  E.top = phi(o(1:3));  E.topNames = D.names(o(1:3));
+E.why = sprintf('%s %+.2f, %s %+.2f, %s %+.2f', D.names{o(1)}, phi(o(1)), D.names{o(2)}, phi(o(2)), D.names{o(3)}, phi(o(3)));
+G = [-(1:40), 1:40] / 10;  best = [inf 0 0];
+for f2 = 1:numel(z)
+    Zp = myRepmat(z, numel(G), 1);  Zp(:, f2) = Zp(:, f2) + G';
+    fl = myFind((rbfPredict(M, Zp) > 0) ~= (E.score > 0));
+    if ~isempty(fl)
+        [d, a] = maxOf(-myAbs(G(fl)));
+        if -d < best(1), best = [-d f2 G(fl(a))]; end
+    end
+end
+if best(2) > 0
+    E.flip = sprintf('%s moved by %+.1f SD', D.names{best(2)}, best(3));
+else
+    E.flip = 'no single feature within 4 SD';
+end
+end
+
+function r = myRound(x)
+% Round half up (non-negative inputs here).
+r = myFloor(x + 0.5);
 end
 
 %% =====================================================================
