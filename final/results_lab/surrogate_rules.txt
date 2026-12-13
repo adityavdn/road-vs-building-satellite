@@ -1,0 +1,20 @@
+Depth-3 tree that copies the RBF SVM (held-out fidelity 0.935)
+if blackTopHat <= 0.03156
+   if hogEntropy <= 0.9198
+      if otsu3MidShare <= 0.1339
+         -> road (road share 0.60)
+      else
+         -> road (road share 1.00)
+   else
+      if stdY <= 0.1817
+         -> road (road share 0.74)
+      else
+         -> building (road share 0.22)
+else
+   if orientEntropy <= 0.7695
+      -> road (road share 0.87)
+   else
+      if meanR <= 0.7285
+         -> building (road share 0.00)
+      else
+         -> building (road share 0.10)

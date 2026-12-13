@@ -77,6 +77,30 @@ Report: [`final/report/ADS_Final_Report_A00091352.pdf`](final/report/ADS_Final_R
 
 Outputs: [`final/results_extra/`](final/results_extra/).
 
+### Lab experiments (`ADS_final('lab')`)
+
+Twelve further tests on the finished models. They do not change the results above and are not part of the report. Run one alone with, for example, `ADS_final('lab', 'tsne')`. Accuracy is on held-out images, same folds as above.
+
+| Part | Result |
+|---|---|
+| `conformal` | Coverage 0.868 / 0.949 / 0.983 / 0.993 for targets 0.90 / 0.95 / 0.98 / 0.99, so slightly short at 0.90 |
+| `calibration` | Platt scaling cuts the tuned RBF SVM's ECE from 0.169 to 0.036; the Brier score gets worse for the linear models and the forest |
+| `surrogate` | A depth-3 tree agrees with the SVM on 93.5 % of held-out patches |
+| `ablation` | All features 0.971; without colour 0.938, without edges 0.944; dropping any other family costs almost nothing |
+| `learning` | RBF SVM 0.883 with 3 training images, about 0.943 with 15 to 23 |
+| `leakage` | Random patch folds look 2.2 points better than whole-image folds; permutation test p = 0.005 (199 shuffles) |
+| `tsne` | Hand-coded t-SNE; 95.9 % of the 10 nearest neighbours on the map share the class |
+| `robustness` | Rotation is harmless; light at 60 % drops accuracy to 0.618 and heavy blur to 0.575 |
+| `augment` | Training with light and blur copies lifts those to 0.953 and 0.868; clean accuracy falls from 0.971 to 0.951. Designed after seeing the robustness result, and the damage is simulated |
+| `graphcut` | Min-cut smoothing of the road map does not help: mean IoU 0.206 without it, 0.171 at lambda 1 |
+| `scan` | Animation of the model reading one image window by window |
+| `shap` | Largest SHAP family per road window: colour in 62, morphology in 13 |
+
+![t-SNE map drawn with the patches](final/results_lab/l7_tsne_patches.png)
+![Accuracy before and after augmentation](final/results_lab/l9_augment.png)
+
+Outputs: [`final/results_lab/`](final/results_lab/).
+
 
 ## Side quest: road vs roof in 25 cm aerial imagery of London (`final/`)
 

@@ -1,0 +1,192 @@
+{Error using <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('load')" style="font-weight:bold">load</a>
+Unable to read file "/MATLAB Drive/Project/results_final/final.mat".
+
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final>labData', '/MATLAB Drive/Project/ADS_final.m', 1166)" style="font-weight:bold">ADS_final>labData</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',1166,0)">line 1166</a>)
+S = load(fullfile(C.out, 'final.mat'));  S.y = double(S.y);  S.foldOf = double(S.foldOf);
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final>labStage', '/MATLAB Drive/Project/ADS_final.m', 1144)" style="font-weight:bold">ADS_final>labStage</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',1144,0)">line 1144</a>)
+t0 = tic;  D = labData(C, out);  fprintf('Lab data ready (%.0f s)\n', toc(t0));
+               ^^^^^^^^^^^^^^^
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final', '/MATLAB Drive/Project/ADS_final.m', 89)" style="font-weight:bold">ADS_final</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',89,0)">line 89</a>)
+    labStage(C, only);
+    ^^^^^^^^^^^^^^^^^
+} 
+clc; for q=1:20, try, A=load('results_final/final.mat'); B=load('results_final/lab/lab_data.mat'); disp([size(A.FEAT) A.R(5,1) numel(B.maps) q]); break; catch, pause(3); end, end; diary('lab_log.txt'); ADS_final('lab'); diary off; f1=dir('results_final/*.*'); disp(isequal([f0(~[f0.isdir]).datenum],[f1(~[f1.isdir]).datenum]));
+{Error using <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('load')" style="font-weight:bold">load</a>
+Unable to read file "/MATLAB Drive/Project/results_final/final.mat".
+
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final>labData', '/MATLAB Drive/Project/ADS_final.m', 1166)" style="font-weight:bold">ADS_final>labData</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',1166,0)">line 1166</a>)
+S = load(fullfile(C.out, 'final.mat'));  S.y = double(S.y);  S.foldOf = double(S.foldOf);
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final>labStage', '/MATLAB Drive/Project/ADS_final.m', 1144)" style="font-weight:bold">ADS_final>labStage</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',1144,0)">line 1144</a>)
+t0 = tic;  D = labData(C, out);  fprintf('Lab data ready (%.0f s)\n', toc(t0));
+               ^^^^^^^^^^^^^^^
+Error in <a href="matlab:matlab.lang.internal.introspective.errorDocCallback('ADS_final', '/MATLAB Drive/Project/ADS_final.m', 89)" style="font-weight:bold">ADS_final</a> (<a href="matlab: opentoline('/MATLAB Drive/Project/ADS_final.m',89,0)">line 89</a>)
+    labStage(C, only);
+    ^^^^^^^^^^^^^^^^^
+} 
+clc; s=dir('results_final/final.mat'); disp(s), fid=fopen('results_final/final.mat'); z=fread(fid,inf,'*uint8'); fclose(fid); disp([numel(z) sum(z~=0)]); disp(char(z(1:min(60,end)))'); try, load('results_final/final.mat'); catch q, disp(q.identifier); end; s=dir('results_final/lab/lab_data.mat'); disp([s.bytes s.datenum]); s=dir('**/final.mat'); disp(string({s.folder})')
+       name: 'final.mat'
+     folder: '/MATLAB Drive/Project/results_final'
+       date: '13-Dec-2026 14:47:01'
+      bytes: 216421
+      isdir: 0
+    datenum: 7.4033e+05
+
+     0     0
+
+MATLAB:load:notBinaryFile
+   1.0e+07 *
+
+    2.9197    0.0740
+
+    "/MATLAB Drive/Project/results_final"
+    "/MATLAB Drive/Project/results_final/results_final"
+
+clc; L={'ADS_final.m','results_final/final.mat','results_final/lab/lab_data.mat','results_final/results_final/final.mat','results_final/lab/conformal.csv'}; for i=1:5, g=dir(L{i}); fid=fopen(L{i}); z=fread(fid,inf,'*uint8'); fclose(fid); fprintf('%d listed %d read %d %s\n',i,g.bytes,numel(z),g.date); end
+1 listed 162364 read 162364 13-Dec-2026 16:22:05
+2 listed 216421 read 0 13-Dec-2026 14:47:01
+3 listed 29197043 read 0 13-Dec-2026 15:59:59
+4 listed 216845 read 216845 07-Dec-2026 11:17:08
+5 listed 377 read 377 13-Dec-2026 16:22:21
+exit
+Lab data ready (0 s)
+
+--- conformal ---
+target 0.90: coverage 0.868 (road 0.848, building 0.887); sets: one 0.881, both 0.000, none 0.119; right when one 0.984; images reaching target 0.68
+target 0.95: coverage 0.949 (road 0.945, building 0.953); sets: one 0.965, both 0.000, none 0.035; right when one 0.983; images reaching target 0.76
+target 0.98: coverage 0.983 (road 0.983, building 0.983); sets: one 0.899, both 0.101, none 0.000; right when one 0.981; images reaching target 0.78
+target 0.99: coverage 0.993 (road 0.995, building 0.990); sets: one 0.744, both 0.256, none 0.000; right when one 0.990; images reaching target 0.92
+(5 s)
+
+--- calibration ---
+Logistic regression          Brier 0.0582 -> 0.0663   ECE 0.0427 -> 0.0278
+Linear SVM (mid-term)        Brier 0.0600 -> 0.0698   ECE 0.0551 -> 0.0281
+Linear SVM + Fisher, tuned   Brier 0.0796 -> 0.0876   ECE 0.0755 -> 0.0629
+RBF SVM (mid-term)           Brier 0.0682 -> 0.0547   ECE 0.1599 -> 0.0289
+RBF SVM tuned                Brier 0.0567 -> 0.0279   ECE 0.1688 -> 0.0361
+Random forest                Brier 0.0450 -> 0.0594   ECE 0.0528 -> 0.0568
+(2 s)
+
+--- surrogate ---
+surrogate depth 1: copies the SVM on 0.910 of held-out patches, true accuracy 0.911
+surrogate depth 2: copies the SVM on 0.882 of held-out patches, true accuracy 0.879
+surrogate depth 3: copies the SVM on 0.935 of held-out patches, true accuracy 0.939
+surrogate depth 4: copies the SVM on 0.931 of held-out patches, true accuracy 0.948
+surrogate depth 5: copies the SVM on 0.929 of held-out patches, true accuracy 0.940
+surrogate depth 6: copies the SVM on 0.929 of held-out patches, true accuracy 0.940
+if blackTopHat <= 0.03156
+   if hogEntropy <= 0.9198
+      if otsu3MidShare <= 0.1339
+         -> road (road share 0.60)
+      else
+         -> road (road share 1.00)
+   else
+      if stdY <= 0.1817
+         -> road (road share 0.74)
+      else
+         -> building (road share 0.22)
+else
+   if orientEntropy <= 0.7695
+      -> road (road share 0.87)
+   else
+      if meanR <= 0.7285
+         -> building (road share 0.00)
+      else
+         -> building (road share 0.10)
+(1 s)
+
+--- ablation ---
+all 34           34 features: 0.971 (0.957-0.981)
+no colour        24 features: 0.938 (0.919-0.952)
+no edges         25 features: 0.944 (0.926-0.958)
+no texture       27 features: 0.973 (0.959-0.982)
+no shape         28 features: 0.968 (0.953-0.978)
+no morphology    32 features: 0.971 (0.957-0.981)
+only colour      10 features: 0.966 (0.951-0.977)
+only edges        9 features: 0.949 (0.931-0.962)
+only texture      7 features: 0.895 (0.872-0.914)
+only shape        6 features: 0.855 (0.829-0.878)
+only morphology   2 features: 0.868 (0.842-0.889)
+(11 s)
+
+--- learning ---
+ 3.0 training images: RBF SVM 0.883 (sd 0.055), logistic regression 0.908 (sd 0.044)
+ 6.0 training images: RBF SVM 0.912 (sd 0.035), logistic regression 0.909 (sd 0.031)
+10.6 training images: RBF SVM 0.934 (sd 0.034), logistic regression 0.915 (sd 0.020)
+15.0 training images: RBF SVM 0.943 (sd 0.038), logistic regression 0.917 (sd 0.034)
+22.6 training images: RBF SVM 0.943 (sd 0.035), logistic regression 0.911 (sd 0.020)
+29.6 training images: RBF SVM 0.971 (sd 0.000), logistic regression 0.916 (sd 0.000)
+(44 s)
+
+--- leakage ---
+random patch folds 0.980 (sd 0.002); whole-image folds 0.958 (sd 0.018); optimism 0.022
+permutation test: real labels 0.971, shuffled labels mean 0.500, highest 0.552, p = 0.005
+(174 s)
+
+--- tsne ---
+t-SNE: KL divergence 0.697, perplexity reached 30.000-30.000 (asked 30)
+share of the 10 nearest neighbours with the same class: 0.958 in 34-D, 0.959 in the map
+(14 s)
+
+--- robustness ---
+noise tiles: mean 0.0051, sd 0.9998
+clean        RBF 0.971 (road 0.968, building 0.975), same answer as clean 1.000, LR 0.916
+noise sd 5   RBF 0.970 (road 0.965, building 0.975), same answer as clean 0.999, LR 0.916
+noise sd 15  RBF 0.960 (road 0.948, building 0.973), same answer as clean 0.989, LR 0.881
+noise sd 30  RBF 0.900 (road 0.823, building 0.978), same answer as clean 0.921, LR 0.848
+blur x1      RBF 0.960 (road 0.980, building 0.940), same answer as clean 0.976, LR 0.926
+blur x3      RBF 0.746 (road 0.975, building 0.517), same answer as clean 0.760, LR 0.757
+blur x6      RBF 0.575 (road 0.955, building 0.195), same answer as clean 0.589, LR 0.575
+light 60%    RBF 0.618 (road 1.000, building 0.235), same answer as clean 0.614, LR 0.588
+light 80%    RBF 0.916 (road 0.998, building 0.835), same answer as clean 0.915, LR 0.892
+light 120%   RBF 0.882 (road 0.777, building 0.988), same answer as clean 0.899, LR 0.851
+turn 90      RBF 0.970 (road 0.965, building 0.975), same answer as clean 0.999, LR 0.916
+turn 180     RBF 0.971 (road 0.968, building 0.975), same answer as clean 1.000, LR 0.916
+turn 270     RBF 0.970 (road 0.965, building 0.975), same answer as clean 0.999, LR 0.916
+CHECK clean row equals the final tuned RBF: |diff| 0
+(668 s)
+
+--- augment ---
+clean        clean training 0.971, augmented 0.951 (-0.020)
+noise sd 5   clean training 0.970, augmented 0.953 (-0.017)
+noise sd 15  clean training 0.960, augmented 0.949 (-0.011)
+noise sd 30  clean training 0.900, augmented 0.915 (+0.015)
+blur x1      clean training 0.960, augmented 0.951 (-0.009)
+blur x3      clean training 0.746, augmented 0.953 (+0.206)
+blur x6      clean training 0.575, augmented 0.868 (+0.293)
+light 60%    clean training 0.618, augmented 0.953 (+0.335)
+light 80%    clean training 0.916, augmented 0.958 (+0.041)
+light 120%   clean training 0.882, augmented 0.955 (+0.073)
+turn 90      clean training 0.970, augmented 0.954 (-0.016)
+turn 180     clean training 0.971, augmented 0.951 (-0.020)
+turn 270     clean training 0.970, augmented 0.954 (-0.016)
+mean over the 12 damaged conditions: 0.870 -> 0.943
+(360 s)
+
+--- graphcut ---
+CHECK min-cut finds the true optimum of 20 small problems (all 512 labelings tried): max |diff| 0
+CHECK max-flow equals the energy of the cut on every map: max |diff| 1.7e-13
+                 IoU r+b   IoU all   precision   recall  (mean of 10 images)
+two-stage rule   0.357     0.206     0.340       0.403
+p(road) > 0.5    0.371     0.206     0.334       0.419
+graph cut        0.371     0.206     0.334       0.419
+images where the cut beats p > 0.5 on IoU: 0, worse: 0; lambda used: 0 0 0 0 0 0 0 0 0 0 
+lambda 0.00: mean IoU all 0.206
+lambda 0.25: mean IoU all 0.201
+lambda 0.50: mean IoU all 0.181
+lambda 1.00: mean IoU all 0.171
+lambda 1.50: mean IoU all 0.118
+lambda 2.00: mean IoU all 0.070
+lambda 3.00: mean IoU all 0.051
+(169 s)
+
+--- scan ---
+scan of image 1: 120 windows, 19 road, 24 building, 77 other
+(7 s)
+
+--- shap ---
+windows led by colour 62, edges 0, texture 0, shape 0, morphology 13
+(10 s)
+
+Lab done in 1465 s. Results in /MATLAB Drive/Project/results_final/lab
