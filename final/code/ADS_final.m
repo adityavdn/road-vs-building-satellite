@@ -15,7 +15,7 @@ function ADS_final(mode, varargin)
 %   ADS_final('xai')     only the XAI stage, from results_final/final.mat
 %   ADS_final('extra')   third class, image bootstrap and seeds, exact SVM (SMO),
 %                        SHAP explanation map, damage flag (results_final/extra/)
-%   ADS_final('lab')     eleven more experiments on the finished models (results_final/lab/):
+%   ADS_final('lab')     twelve more experiments on the finished models (results_final/lab/):
 %                        conformal sets, calibration, surrogate tree, ablation, learning
 %                        curve, leakage test, t-SNE, robustness and its repair, graph cut, scan animation
 %   ADS_final('selftest') every hand-coded routine against MATLAB's built-in
@@ -933,10 +933,10 @@ groups = {{'meanR', 'meanG', 'meanB', 'stdR', 'stdG', 'stdB', 'meanY', 'stdY', '
 fam = zeros(1, numel(names));
 for g = 1:numel(groups)
     for f = 1:numel(names)
-        if any(strcmp(names{f}, groups{g})), fam(f) = g; end
+        if mySum(double(strcmp(names{f}, groups{g}))) > 0, fam(f) = g; end
     end
 end
-if any(fam == 0), fprintf('  WARNING: features without a family: %s\n', strjoin(names(fam == 0), ', ')); end
+if mySum(double(fam == 0)) > 0, fprintf('  WARNING: features without a family: %s\n', strjoin(names(fam == 0), ', ')); end
 end
 
 function shapMap(first, PH, fam, P, out)
@@ -1134,7 +1134,7 @@ r = myFloor(x + 0.5);
 end
 
 %% =====================================================================
-%%   Lab: ADS_final('lab') - eleven extra experiments on the finished models
+%%   Lab: ADS_final('lab') - twelve extra experiments on the finished models
 %% =====================================================================
 function labStage(C, only)
 % Reads results_final/final.mat and never writes to it: everything goes to
