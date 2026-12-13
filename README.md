@@ -79,7 +79,7 @@ Outputs: [`final/results_extra/`](final/results_extra/).
 
 ### Lab experiments (`ADS_final('lab')`)
 
-Twelve further tests on the finished models. They do not change the results above and are not part of the report. Run one alone with, for example, `ADS_final('lab', 'tsne')`. Accuracy is on held-out images, same folds as above.
+Twelve further tests on the finished models. They do not change the results above. The report covers them in Section 6.6. Run one alone with, for example, `ADS_final('lab', 'tsne')`. Accuracy is on held-out images, same folds as above.
 
 | Part | Result |
 |---|---|
