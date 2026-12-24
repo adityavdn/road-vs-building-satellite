@@ -2581,18 +2581,18 @@ M = imread(fullfile(dataDir, 'masks',  sprintf('mask%04d.png',  id)));
 try, set(groot, 'defaultFigureTheme', 'light'); catch, end
 fig = figure('Visible', 'off', 'Position', [0 0 1200 800], 'Color', 'w');
 subplot(4, 6, [1 2 3 7 8 9]);  image(I);  axis image off;  hold on
-title('Source image (road and building patches boxed)');
+title('Source image (road and building patches boxed)', 'Color', 'k');
 for j = myFind(src == id)'
     ec = cb;  if y(j) == 1, ec = cr; end
     rectangle('Position', [cand(sel(j), 3), cand(sel(j), 2), P, P], 'EdgeColor', ec, 'LineWidth', 1.5);
 end
-subplot(4, 6, [4 5 6 10 11 12]);  image(M);  axis image off;  title('Its mask (colour = class)');
+subplot(4, 6, [4 5 6 10 11 12]);  image(M);  axis image off;  title('Its mask (colour = class)', 'Color', 'k');
 ir = myFind(y == 1);  ib = myFind(y == 0);
 for k = 1:6
     subplot(4, 6, 12 + k);  image(X(:, :, :, ir(k * 61)));  axis image off
-    if k == 1, title('road patches'); end
+    if k == 1, title('road patches', 'Color', 'k'); end
     subplot(4, 6, 18 + k);  image(X(:, :, :, ib(k * 61)));  axis image off
-    if k == 1, title('building patches'); end
+    if k == 1, title('building patches', 'Color', 'k'); end
 end
 saveFig(fig, out, 'f0_dataset');
 end
