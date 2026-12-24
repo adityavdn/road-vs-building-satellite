@@ -132,7 +132,7 @@ for c = 1:size(cfg, 1)
     PP(c, :) = [P, pur, nAv, numel(y) / 2, meanOf(double((s1 > 0) == (y == 1))), nOk / numel(y), lo, hi];
     fprintf('  P=%d purity=%.2f: %d/class, LR %.3f, RBF %.3f (%.0f s)\n', P, pur, numel(y) / 2, PP(c, 6:7), toc);
     if P == P0 && pur == PUR0                     % keep the main sample
-        mFEAT = FEAT;  my = y;  msrc = src;  mfold = foldOf;  mX = X;
+        mFEAT = FEAT;  my = y;  msrc = src;  mfold = foldOf;  mX = X;  mCand = cand;  mSel = sel;
     end
 end
 writeTable(fullfile(RESULTS_DIR, 'patch_purity.csv'), ...
@@ -140,6 +140,7 @@ writeTable(fullfile(RESULTS_DIR, 'patch_purity.csv'), ...
 FEAT = mFEAT;  y = my;  src = msrc;  foldOf = mfold;  X = mX;
 [~, names] = extractFeatures(X(:, :, :, 1));
 N = numel(y);  nF = numel(names);
+datasetFigure(DATA_DIR, mCand, mSel, X, y, P0, CLR_ROAD, CLR_BLD, RESULTS_DIR);
 
 %% ------------------------------------------ Task 4: statistics on the final sample
 % Descriptive stats per class; Welch t and Mann-Whitney U per feature (Bonferroni
@@ -2565,6 +2566,35 @@ for c = 1:numel(v)
     fill([c - 0.35, c + 0.35, c + 0.35, c - 0.35], [0 0 v(c) v(c)], colours(c, :), 'edgecolor', 'k');
 end
 set(gca, 'xtick', 1:numel(v));  xlim([0.4 numel(v) + 0.6]);
+end
+
+function datasetFigure(dataDir, cand, sel, X, y, P, cr, cb, out)
+% The data at a glance: one source image with its sampled patches, its mask,
+% and six road and six building patches from the balanced sample.
+src = cand(sel, 1);  nR = zeros(1, myMax(src));  nB = nR;
+for j = 1:numel(sel)
+    if y(j) == 1, nR(src(j)) = nR(src(j)) + 1; else, nB(src(j)) = nB(src(j)) + 1; end
+end
+[~, id] = maxOf(nR .* nB);                       % an image rich in both classes
+I = imread(fullfile(dataDir, 'images', sprintf('image%04d.jpg', id)));
+M = imread(fullfile(dataDir, 'masks',  sprintf('mask%04d.png',  id)));
+try, set(groot, 'defaultFigureTheme', 'light'); catch, end
+fig = figure('Visible', 'off', 'Position', [0 0 1200 800], 'Color', 'w');
+subplot(4, 6, [1 2 3 7 8 9]);  image(I);  axis image off;  hold on
+title('Source image (road and building patches boxed)');
+for j = myFind(src == id)'
+    ec = cb;  if y(j) == 1, ec = cr; end
+    rectangle('Position', [cand(sel(j), 3), cand(sel(j), 2), P, P], 'EdgeColor', ec, 'LineWidth', 1.5);
+end
+subplot(4, 6, [4 5 6 10 11 12]);  image(M);  axis image off;  title('Its mask (colour = class)');
+ir = myFind(y == 1);  ib = myFind(y == 0);
+for k = 1:6
+    subplot(4, 6, 12 + k);  image(X(:, :, :, ir(k * 61)));  axis image off
+    if k == 1, title('road patches'); end
+    subplot(4, 6, 18 + k);  image(X(:, :, :, ib(k * 61)));  axis image off
+    if k == 1, title('building patches'); end
+end
+saveFig(fig, out, 'f0_dataset');
 end
 
 function u = uniqueInts(v)
