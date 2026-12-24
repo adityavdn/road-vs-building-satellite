@@ -570,7 +570,7 @@ fprintf('XAI: top permutation features LR %s, %s, %s | RBF %s, %s, %s | Spearman
         names{oL(1:3)}, names{oR(1:3)}, rho);
 fprintf('XAI: errors LR %d, RBF %d (%d without a one-feature flip within 4 SD)\n', nErr, nErr(2) - mySum(CF(2, :)));
 
-% Figure 7: (a) permutation importance of both models, (b) white-box weights,
+% Figure 8: (a) permutation importance of both models, (b) white-box weights,
 % (c) partial dependence of the RBF SVM, (d) counterfactual features of the errors.
 fig = figure('Visible', 'off', 'Position', [0 0 1300 900]);
 u = oR(1:10);
