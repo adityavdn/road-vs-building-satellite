@@ -1789,13 +1789,20 @@ for j = 1:numel(p)
         Rt(r, c, b) = p(j) * CL(1, b) + (1 - p(j)) * 0.12;     % brightness = p(road)
     end
     fr = [F, ones(size(F, 1), 12, 3), Rt];  fr = uint8(255 * fr(1:2:end, 1:2:end, :));
-    [ix, map] = rgb2ind(fr, 96, 'nodither');
+    [ix, map] = cubePalette(fr);
     if j == 1, imwrite(ix, map, file, 'gif', 'LoopCount', inf, 'DelayTime', 0.06);
     else, dt = 0.06;  if j == numel(p), dt = 3; end
         imwrite(ix, map, file, 'gif', 'WriteMode', 'append', 'DelayTime', dt); end
 end
 fprintf('scan of image %d: %d windows, %d road, %d building, %d other\n', m.img, numel(p), ...
         mySum(double(cls == 1)), mySum(double(cls == 2)), mySum(double(cls == 3)));
+end
+
+function [ix, map] = cubePalette(fr)
+% Hand-written colour quantiser for the GIF: a fixed 6 x 6 x 6 colour cube (216 colours).
+q = myFloor(double(fr) / 255 * 5 + 0.5);                  % 0..5 in each channel
+ix = uint8(q(:, :, 1) * 36 + q(:, :, 2) * 6 + q(:, :, 3));
+k = (0:215)';  map = [myFloor(k / 36), myMod(myFloor(k / 6), 6), myMod(k, 6)] / 5;
 end
 
 % --------------------------------------------------------- SHAP map, redrawn
